@@ -272,8 +272,8 @@ GEMINI_DIRECT_MODEL_IDS = {spec["candidates"][0]: alias for alias, spec in GEMIN
 
 # Curated 13-model client catalog (5 local cluster/* + 5 nim/* + 3 gemini/*)
 CLIENT_MODELS = [
-    {"id": "cluster/code", "name": "Cluster Code (30B MoE -> 14B)", "ctx": 16384, "out": 4096, "tools": True, "vision": False},
-    {"id": "cluster/fast-agent", "name": "Cluster Fast Agent (8B 130 tok/s)", "ctx": 16384, "out": 4096, "tools": True, "vision": False},
+    {"id": "cluster/code", "name": "Cluster Code (30B MoE -> 14B)", "ctx": 32768, "out": 4096, "tools": True, "vision": False},
+    {"id": "cluster/fast-agent", "name": "Cluster Fast Agent (8B 130 tok/s)", "ctx": 32768, "out": 4096, "tools": True, "vision": False},
     {"id": "cluster/vision-heavy", "name": "Cluster Vision Heavy (26B 32K)", "ctx": 32768, "out": 4096, "tools": True, "vision": True},
     {"id": "cluster/reasoning", "name": "Cluster Reasoning (R1-14B Think)", "ctx": 8192, "out": 4096, "tools": True, "vision": False},
     {"id": "cluster/math", "name": "Cluster Math (Phi-4 14B)", "ctx": 8192, "out": 4096, "tools": False, "vision": False},

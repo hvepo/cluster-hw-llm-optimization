@@ -293,23 +293,31 @@ def setup_vscode_byok(ctx, os_tag, endpoint, dry_run=False, uninstall=False):
         nim_key = cluster_lib.resolve_nvidia_api_key()
         has_gemini = cluster_lib.is_gemini_pro_configured()
         byok_models = CLIENT_MODELS + (NIM_CHAT_MODELS if nim_key else []) + (GEMINI_CLIENT_MODELS if has_gemini else [])
+        def _byok_model_entry(m):
+            ctx_win = int(m["ctx"])
+            out_tok = int(m["out"])
+            max_in = (
+                max(4096, int(ctx_win * 0.85) - out_tok)
+                if m["id"].startswith("cluster/")
+                else max(4096, ctx_win - out_tok)
+            )
+            return {
+                "id": m["id"],
+                "name": m["name"],
+                "url": chat_url,
+                "toolCalling": m["tools"],
+                "vision": m["vision"],
+                "contextWindow": ctx_win,
+                "maxInputTokens": max_in,
+                "maxOutputTokens": out_tok,
+                "requestHeaders": {"X-Api-Key": gw_api_key},
+            }
+
         cluster_entry = {
             "name": provider_name,
             "vendor": "customendpoint",
             "apiType": "chat-completions",
-            "models": [
-                {
-                    "id": m["id"],
-                    "name": m["name"],
-                    "url": chat_url,
-                    "toolCalling": m["tools"],
-                    "vision": m["vision"],
-                    "maxInputTokens": m["ctx"],
-                    "maxOutputTokens": m["out"],
-                    "requestHeaders": {"X-Api-Key": gw_api_key},
-                }
-                for m in byok_models
-            ],
+            "models": [_byok_model_entry(m) for m in byok_models],
         }
         if existing_secret_api_key:
             cluster_entry["apiKey"] = existing_secret_api_key

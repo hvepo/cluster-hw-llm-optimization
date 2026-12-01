@@ -62,13 +62,13 @@
         },
         "t-fast-agent": {
           "underlying_model": "Qwen3-8B Q4_K_M (4.79 GiB)",
-          "winner_config": "pc-fast-fa",
+          "winner_config": "pc-fast-fa-q8-32k",
           "load_params": {
-            "context_length": 16384,
-            "parallel": 4,
+            "context_length": 32768,
+            "parallel": 2,
             "flash_attention": true,
-            "k_cache_quant": "f16",
-            "v_cache_quant": "f16",
+            "k_cache_quant": "q8_0",
+            "v_cache_quant": "q8_0",
             "eval_batch_size": 2048,
             "physical_batch_size": 512,
             "context_checkpoints": 32,
@@ -76,6 +76,13 @@
             "auto_fit": false,
             "gpu_strict_vram_cap": false,
             "offload_ratio": "max"
+          },
+          "verified_32k_p2": {
+            "vram_used_mib": 9747,
+            "startup_s": 4.82,
+            "decode_256_wall_tps": 72.9,
+            "needle_50pct": "3/3",
+            "needle_23k_agent_mode": "3/3"
           },
           "co_residency_alt_config": "pc-fast-q8-16k (q8_0 KV -> 7.29 GiB, 120.4 c1 / 326.65 c4; co-resident with t-autocomplete-tab + text-embedding-t-embed-index in 10.01 GiB)",
           "baseline": {"c1_tps": 101.21, "c4_tps": 264.42, "prefill_2048_tps": 178.4, "prefill_4096_tps": 2800.1, "ttft_ms": 37.2, "startup_s": 5.2, "mem_gib": 9.81},
@@ -198,15 +205,21 @@
         },
         "p-code-moe": {
           "underlying_model": "Qwen3-Coder-30B-A3B-Instruct Q4_K_M (~17.28 GiB)",
-          "winner_config": "lap-codmoe-fa-vk279",
+          "winner_config": "lap-codmoe-fa-vk279-32k",
           "load_params": {
-            "context_length": 16384,
-            "parallel": 4,
+            "context_length": 32768,
+            "parallel": 2,
             "flash_attention": true,
             "offload_kv_cache_to_gpu": true,
             "eval_batch_size": 2048,
             "physical_batch_size": 512,
             "context_checkpoints": 32
+          },
+          "verified_32k_p2": {
+            "startup_s": 92.86,
+            "decode_256_wall_tps": 19.7,
+            "needle_50pct": "3/3",
+            "needle_95pct_29k": "3/3"
           },
           "baseline": {"c1_tps": 23.41, "c4_tps": 27.84, "prefill_2048_tps": 14.3, "prefill_4096_tps": 367.7, "ttft_ms": 595.4, "startup_s": 85.2},
           "optimized": {"c1_tps": 32.39, "c4_tps": 45.95, "prefill_2048_tps": 657.6, "prefill_4096_tps": 695.7, "ttft_ms": 476.1, "startup_s": 79.4, "needle_50pct": "3/3", "needle_100pct": "3/3"}

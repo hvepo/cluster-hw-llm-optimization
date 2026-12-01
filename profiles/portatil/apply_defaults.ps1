@@ -65,8 +65,8 @@ $laptopModels = @(
     },
     @{
         Key                 = "p-code-moe"
-        ContextLength       = 16384
-        Parallel            = 4
+        ContextLength       = 32768
+        Parallel            = 2
         FlashAttention      = $true
         EvalBatchSize       = 2048
         PhysicalBatchSize   = 512

@@ -615,7 +615,7 @@ def check_gateway_and_clients():
         _, _, oai_m = req_json("GET", "/v1/models")
         oai_ids = {m["id"]: m for m in oai_m["data"]}
         assert "cluster/code" in oai_ids and oai_ids["cluster/code"]["resolved_model"] == "p-code-moe"
-        assert oai_ids["cluster/code"]["context_length"] == 16384
+        assert oai_ids["cluster/code"]["context_length"] == 32768
         assert oai_ids["cluster/code-fast"]["resolved_model"] == "t-code-chat"
         assert oai_ids["cluster/code-fast"]["context_length"] == 12288
         assert "t-draft-coder" not in oai_ids and "p-draft-gemma-moe-mtp" not in oai_ids
@@ -923,6 +923,10 @@ def check_gateway_and_clients():
         byok_ids = [m.get("id") for m in byok_models_out]
         assert len(byok_ids) == 13 and "cluster/code" in byok_ids and "nim/ultra" in byok_ids and "gemini/orchestrator" in byok_ids
         assert all(isinstance(m.get("requestHeaders"), dict) and bool((m["requestHeaders"].get("X-Api-Key") or "").strip()) for m in byok_models_out)
+        for req_id in ("cluster/code", "cluster/fast-agent"):
+            bm = next(m for m in byok_models_out if m.get("id") == req_id)
+            assert bm["contextWindow"] == 32768 and bm["maxOutputTokens"] == 4096
+            assert bm["maxInputTokens"] == 23756 and bm["maxInputTokens"] < bm["contextWindow"] - bm["maxOutputTokens"]
 
         lms_mcp = json.load(open(os.path.join(win_home, ".lmstudio", "mcp.json"), encoding="utf-8"))
         assert "browse" in lms_mcp["mcpServers"] and "cluster-hw-llm" in lms_mcp["mcpServers"]
