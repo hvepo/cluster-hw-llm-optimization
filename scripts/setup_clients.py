@@ -131,7 +131,7 @@ def setup_opencode(ctx, os_tag, endpoint, dry_run=False, uninstall=False):
                 inst.write_json_atomic(oc_cfg, data, dry_run=dry_run)
             continue
 
-        print(f"[{os_tag}:opencode] enforce unified 13-model Cluster Mode (hide raw/free providers) -> {oc_cfg} ({v1_url})")
+        print(f"[{os_tag}:opencode] enforce unified 10-model Cluster Mode (hide raw/free providers) -> {oc_cfg} ({v1_url})")
         data = inst.load_json_safe(oc_cfg, {})
 
         # Clean up pre-existing legacy v2 `providers` & duplicate `provider` entries on PC/Laptop.
@@ -150,7 +150,7 @@ def setup_opencode(ctx, os_tag, endpoint, dry_run=False, uninstall=False):
             data["provider"].pop(lk, None)
 
         cur_model = str(data.get("model") or "").strip()
-        if not cur_model or cur_model.startswith(("lmstudio/", "ollama/", "nvidia/", "nvidia-nim/", "sglang/", "opencode/")):
+        if not cur_model or cur_model.startswith(("lmstudio/", "ollama/", "nvidia/", "nvidia-nim/", "sglang/", "opencode/", "gemini/", "cluster/gemini/")):
             data["model"] = "cluster/code"
 
         def _oc_entry(m, model_id=None):
@@ -174,15 +174,10 @@ def setup_opencode(ctx, os_tag, endpoint, dry_run=False, uninstall=False):
             for m in NIM_CHAT_MODELS:
                 models_map[m["id"]] = _oc_entry(m)
 
-        has_gemini = cluster_lib.is_gemini_pro_configured()
-        if has_gemini:
-            for m in GEMINI_CLIENT_MODELS:
-                models_map[m["id"]] = _oc_entry(m)
-
         gw_api_key = _resolve_gateway_api_key(endpoint, dry_run=dry_run)
         data["provider"]["cluster"] = {
             "npm": "@ai-sdk/openai-compatible",
-            "name": "Cluster (Local + NIM + Gemini Pro)",
+            "name": "Cluster (Local + NIM)",
             "options": {
                 "baseURL": v1_url,
                 "apiKey": gw_api_key,
@@ -291,8 +286,7 @@ def setup_vscode_byok(ctx, os_tag, endpoint, dry_run=False, uninstall=False):
 
         gw_api_key = _resolve_gateway_api_key(endpoint, dry_run=dry_run)
         nim_key = cluster_lib.resolve_nvidia_api_key()
-        has_gemini = cluster_lib.is_gemini_pro_configured()
-        byok_models = CLIENT_MODELS + (NIM_CHAT_MODELS if nim_key else []) + (GEMINI_CLIENT_MODELS if has_gemini else [])
+        byok_models = CLIENT_MODELS + (NIM_CHAT_MODELS if nim_key else [])
         def _byok_model_entry(m):
             ctx_win = int(m["ctx"])
             out_tok = int(m["out"])
@@ -436,8 +430,6 @@ def setup_shell_helpers(ctx, os_tag, endpoint, dry_run=False, uninstall=False):
             "}\n"
             "function nim-chat { cluster-chat --model nim/ultra @args }\n"
             "function nim-orchestrate { cluster-chat --orchestrate --model nim/ultra @args }\n"
-            "function gemini-chat { cluster-chat --model gemini/pro @args }\n"
-            "function gemini-orchestrate { cluster-chat --orchestrate --model gemini/orchestrator @args }\n"
             "function nim-aider {\n"
             "  if (-not $env:NVIDIA_API_KEY) { Write-Host 'nim-aider: NVIDIA_API_KEY not set' -ForegroundColor Yellow; return 1 }\n"
             "  $env:OPENAI_API_BASE = 'https://integrate.api.nvidia.com/v1'\n"
@@ -518,8 +510,6 @@ def setup_shell_helpers(ctx, os_tag, endpoint, dry_run=False, uninstall=False):
         "}\n"
         "nim-chat() { cluster-chat --model nim/ultra \"$@\"; }\n"
         "nim-orchestrate() { cluster-chat --orchestrate --model nim/ultra \"$@\"; }\n"
-        "gemini-chat() { cluster-chat --model gemini/pro \"$@\"; }\n"
-        "gemini-orchestrate() { cluster-chat --orchestrate --model gemini/orchestrator \"$@\"; }\n"
         "nim-aider() {\n"
         '  if [ -z "$NVIDIA_API_KEY" ]; then echo "nim-aider: NVIDIA_API_KEY not set" >&2; return 1; fi\n'
         '  OPENAI_API_BASE="https://integrate.api.nvidia.com/v1" OPENAI_API_KEY="$NVIDIA_API_KEY" aider --model "openai/nvidia/nemotron-3-ultra-550b-a55b" "$@"\n'

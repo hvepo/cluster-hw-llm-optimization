@@ -62,7 +62,7 @@ def render_continue_yaml(node, endpoint, mcp_command, mcp_args, repo_str, api_ke
         order = TORRE_ORDER
 
     has_nim = include_all or bool(cluster_lib.resolve_nvidia_api_key())
-    has_gemini = include_all or cluster_lib.is_gemini_pro_configured()
+    has_gemini = False
 
     lines = [
         f"# Managed by cluster-hw-llm-optimization/scripts/install_continue.py (node={norm_node})",

@@ -907,10 +907,10 @@ def check_gateway_and_clients():
         assert "providers" not in oc_d
         assert oc_d.get("model") == "cluster/code"
         assert oc_d["provider"]["cluster"]["options"]["baseURL"] == "http://127.0.0.1:1235/v1"
-        assert len(oc_d["provider"]["cluster"]["models"]) == 13
+        assert len(oc_d["provider"]["cluster"]["models"]) == 10
         assert oc_d["provider"]["cluster"]["models"]["code"]["id"] == "cluster/code"
         assert oc_d["provider"]["cluster"]["models"]["nim/ultra"]["id"] == "nim/ultra"
-        assert oc_d["provider"]["cluster"]["models"]["gemini/orchestrator"]["id"] == "gemini/orchestrator"
+        assert not any(k.startswith("gemini/") for k in oc_d["provider"]["cluster"]["models"])
         denied = {p["resource"] for p in oc_d.get("policies") or [] if p.get("action") == "provider.use" and p.get("effect") == "deny"}
         assert {"lmstudio", "ollama", "opencode", "nvidia", "nvidia-nim", "sglang"}.issubset(denied)
 
@@ -921,7 +921,7 @@ def check_gateway_and_clients():
         assert "apiKey" not in byok_cl
         byok_models_out = byok_cl.get("models") or []
         byok_ids = [m.get("id") for m in byok_models_out]
-        assert len(byok_ids) == 13 and "cluster/code" in byok_ids and "nim/ultra" in byok_ids and "gemini/orchestrator" in byok_ids
+        assert len(byok_ids) == 10 and "cluster/code" in byok_ids and "nim/ultra" in byok_ids and not any(mid.startswith("gemini/") for mid in byok_ids)
         assert all(isinstance(m.get("requestHeaders"), dict) and bool((m["requestHeaders"].get("X-Api-Key") or "").strip()) for m in byok_models_out)
         for req_id in ("cluster/code", "cluster/fast-agent"):
             bm = next(m for m in byok_models_out if m.get("id") == req_id)
@@ -961,7 +961,7 @@ def check_gateway_and_clients():
             os.path.join(posix_home, ".continue", "config.yaml"),
         ):
             ptxt = open(cont_p, encoding="utf-8").read()
-            assert "Portatil" in ptxt and "cluster/code" in ptxt and "nim/ultra" in ptxt and "gemini/orchestrator" in ptxt and "mcpServers:" in ptxt
+            assert "Portatil" in ptxt and "cluster/code" in ptxt and "nim/ultra" in ptxt and "gemini/" not in ptxt and "mcpServers:" in ptxt
 
         # Verify env.ps1 uses POSIX '/' paths when Windows runs via wsl.exe bridge, and provisions gateway.token
         env_wsl = dict(env)

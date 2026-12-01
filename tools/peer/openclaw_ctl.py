@@ -365,10 +365,10 @@ def configure_openclaw(cfg=None, config_path=None):
         "baseUrl": gw_url,
         "apiKey": api_key,
         "api": "openai-completions",
-        "models": catalog.openclaw_model_entries(),
+        "models": catalog.openclaw_model_entries(include_gemini=False),
     }
 
-    # Remove duplicate standalone nvidia-nim provider; all 13 curated local+NIM+Gemini models route cleanly through :1235
+    # Remove duplicate standalone nvidia-nim provider; all curated local+NIM models route cleanly through :1235
     providers.pop("nvidia-nim", None)
 
     agents_sec = data.setdefault("agents", {})
@@ -378,7 +378,6 @@ def configure_openclaw(cfg=None, config_path=None):
     prev_model = defaults.get("model") or {}
     prev_fbs = [f for f in (prev_model.get("fallbacks") or []) if not str(f).startswith(("cluster-local/", "nvidia-nim/"))]
     fallbacks = [
-        "cluster-local/gemini/orchestrator",
         "cluster-local/nim/ultra",
         "cluster-local/nim/fast",
         "cluster-local/cluster/code",
