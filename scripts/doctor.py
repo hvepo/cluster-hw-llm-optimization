@@ -918,8 +918,11 @@ def check_gateway_and_clients():
         names = [x.get("name") for x in byok]
         assert names == ["Google", "Local Cluster (LM Link)"]
         byok_cl = next(x for x in byok if x.get("name") == "Local Cluster (LM Link)")
-        byok_ids = [m.get("id") for m in byok_cl.get("models") or []]
+        assert "apiKey" not in byok_cl
+        byok_models_out = byok_cl.get("models") or []
+        byok_ids = [m.get("id") for m in byok_models_out]
         assert len(byok_ids) == 13 and "cluster/code" in byok_ids and "nim/ultra" in byok_ids and "gemini/orchestrator" in byok_ids
+        assert all(isinstance(m.get("requestHeaders"), dict) and bool((m["requestHeaders"].get("X-Api-Key") or "").strip()) for m in byok_models_out)
 
         lms_mcp = json.load(open(os.path.join(win_home, ".lmstudio", "mcp.json"), encoding="utf-8"))
         assert "browse" in lms_mcp["mcpServers"] and "cluster-hw-llm" in lms_mcp["mcpServers"]

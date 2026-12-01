@@ -273,11 +273,14 @@ def setup_vscode_byok(ctx, os_tag, endpoint, dry_run=False, uninstall=False):
             arr = []
 
         # Drop empty stub entries ('lmstudio', 'NVIDIA NIM', 'OpenRouter') or previous cluster entries, preserving real providers.
+        existing_secret_api_key = ""
         cleaned = []
         for item in arr:
             if not isinstance(item, dict):
                 continue
             item_name = item.get("name")
+            if item_name == provider_name and str(item.get("apiKey") or "").startswith("${input:"):
+                existing_secret_api_key = str(item["apiKey"])
             if item_name in (provider_name, "NVIDIA NIM Cloud", "Cluster (Local + NIM)", "Cluster (Local + NIM + Gemini Pro)"):
                 continue
             ms = item.get("models") or []
@@ -293,7 +296,6 @@ def setup_vscode_byok(ctx, os_tag, endpoint, dry_run=False, uninstall=False):
         cluster_entry = {
             "name": provider_name,
             "vendor": "customendpoint",
-            "apiKey": gw_api_key,
             "apiType": "chat-completions",
             "models": [
                 {
@@ -304,12 +306,15 @@ def setup_vscode_byok(ctx, os_tag, endpoint, dry_run=False, uninstall=False):
                     "vision": m["vision"],
                     "maxInputTokens": m["ctx"],
                     "maxOutputTokens": m["out"],
+                    "requestHeaders": {"X-Api-Key": gw_api_key},
                 }
                 for m in byok_models
             ],
         }
+        if existing_secret_api_key:
+            cluster_entry["apiKey"] = existing_secret_api_key
         cleaned.append(cluster_entry)
-        inst.write_json_atomic(path, cleaned, dry_run=dry_run)
+        inst.write_json_atomic(path, cleaned, dry_run=dry_run, mode=0o600)
 
 
 def setup_continue(ctx, os_tag, endpoint, dry_run=False, uninstall=False):
