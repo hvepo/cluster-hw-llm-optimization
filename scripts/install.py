@@ -358,13 +358,55 @@ def sync_workspace_mirrors(dry_run=False):
     write_json_atomic(agents_skills_json, {"entries": [{"path": "skills"}]}, dry_run=dry_run)
 
 
-def install_agy(ctx, os_tag, dry_run=False, uninstall=False):
+CBM_INSTALL_URL = "https://raw.githubusercontent.com/DeusData/codebase-memory-mcp/main/install.sh"
+
+
+def get_cbm_bin_path(ctx, os_tag):
+    """Return resolved codebase-memory-mcp binary path for WSL/Linux, else None."""
+    if os_tag not in ("wsl", "linux"):
+        return None
+    return os.path.join(ctx["home_local"], ".local", "bin", "codebase-memory-mcp")
+
+
+def ensure_cbm_binary(ctx, os_tag, dry_run=False):
+    """Ensure the pure-C codebase-memory-mcp binary is installed without touching agent configs."""
+    cbm_bin = get_cbm_bin_path(ctx, os_tag)
+    if not cbm_bin:
+        return None
+    if os.environ.get("CLUSTER_INSTALL_POSIX_HOME"):
+        return cbm_bin
+    if os.path.isfile(cbm_bin) and os.access(cbm_bin, os.X_OK):
+        print(f"[{os_tag}:cbm] already installed -> {cbm_bin}")
+        return cbm_bin
+    bin_dir = os.path.dirname(cbm_bin)
+    if dry_run:
+        print(f"[{os_tag}:cbm] dry-run: would run {CBM_INSTALL_URL} --skip-config --dir {bin_dir}")
+        return cbm_bin
+    os.makedirs(bin_dir, exist_ok=True)
+    # CBM's activation barrier rejects group/world-writable target dirs (WSL default umask 0002 -> 0775).
+    cur_mode = os.stat(bin_dir).st_mode & 0o777
+    if cur_mode & 0o022:
+        os.chmod(bin_dir, cur_mode & ~0o022)
+    print(f"[{os_tag}:cbm] installing binary (--skip-config) -> {cbm_bin}")
+    cmd = (
+        f'curl -fsSL "{CBM_INSTALL_URL}" | bash -s -- --skip-config --dir "{bin_dir}"'
+    )
+    r = subprocess.run(["bash", "-lc", cmd], stdin=subprocess.DEVNULL)
+    if r.returncode != 0:
+        raise RuntimeError(f"Failed to install codebase-memory-mcp (exit {r.returncode})")
+    return cbm_bin
+
+
+def install_agy(ctx, os_tag, dry_run=False, uninstall=False, enable_cbm=True):
     agy_dest = os.path.join(ctx["home_local"], ".gemini", "config", "plugins", "cluster-hw-llm-optimization")
+    cbm_dest = os.path.join(ctx["home_local"], ".gemini", "config", "plugins", "codebase-memory")
+    cbm_bin = get_cbm_bin_path(ctx, os_tag) if enable_cbm else None
     if uninstall:
-        if os.path.exists(agy_dest):
-            print(f"[{os_tag}:agy] uninstall {agy_dest}")
-            if not dry_run:
-                shutil.rmtree(agy_dest)
+        for dest in (agy_dest, cbm_dest):
+            if os.path.exists(dest):
+                print(f"[{os_tag}:agy] uninstall {dest}")
+                if not dry_run:
+                    shutil.rmtree(dest)
         return
 
     src_plugin = os.path.join(REPO_ROOT, "plugins", "cluster-hw-llm-optimization")
@@ -405,17 +447,40 @@ def install_agy(ctx, os_tag, dry_run=False, uninstall=False):
         }
         write_json_atomic(os.path.join(agy_dest, "hooks.json"), hooks_json, dry_run=False)
 
+    if cbm_bin:
+        src_cbm = os.path.join(REPO_ROOT, "plugins", "codebase-memory")
+        print(f"[{os_tag}:agy] install plugin -> {cbm_dest}")
+        if not dry_run:
+            if os.path.exists(cbm_dest):
+                shutil.rmtree(cbm_dest)
+            shutil.copytree(src_cbm, cbm_dest)
+            cbm_mcp_json = {
+                "mcpServers": {
+                    "codebase-memory": {
+                        "command": cbm_bin,
+                        "args": [],
+                    }
+                }
+            }
+            write_json_atomic(os.path.join(cbm_dest, "mcp_config.json"), cbm_mcp_json, dry_run=False)
 
-def _merge_or_remove_vscode_mcp(mcp_path, ctx, os_tag, dry_run=False, uninstall=False):
+
+def _merge_or_remove_vscode_mcp(mcp_path, ctx, os_tag, dry_run=False, uninstall=False, enable_cbm=True):
+    cbm_bin = get_cbm_bin_path(ctx, os_tag) if enable_cbm else None
     if uninstall:
         if not os.path.isfile(mcp_path):
             return
         data = load_json_safe(mcp_path, {})
         srvs = data.get("servers")
-        if isinstance(srvs, dict) and "cluster-hw-llm" in srvs:
-            print(f"[{os_tag}:vscode] uninstall servers.cluster-hw-llm from {mcp_path}")
-            del srvs["cluster-hw-llm"]
-            write_json_atomic(mcp_path, data, dry_run=dry_run)
+        changed = False
+        if isinstance(srvs, dict):
+            for key in ("cluster-hw-llm", "codebase-memory"):
+                if key in srvs:
+                    print(f"[{os_tag}:vscode] uninstall servers.{key} from {mcp_path}")
+                    del srvs[key]
+                    changed = True
+            if changed:
+                write_json_atomic(mcp_path, data, dry_run=dry_run)
         return
 
     print(f"[{os_tag}:vscode] merge servers.cluster-hw-llm -> {mcp_path}")
@@ -428,6 +493,12 @@ def _merge_or_remove_vscode_mcp(mcp_path, ctx, os_tag, dry_run=False, uninstall=
         "args": ctx["mcp_args"],
         "env": {"CLUSTER_REPO_ROOT": ctx["repo_str"]},
     }
+    if cbm_bin:
+        data["servers"]["codebase-memory"] = {
+            "type": "stdio",
+            "command": cbm_bin,
+            "args": [],
+        }
     write_json_atomic(mcp_path, data, dry_run=dry_run)
 
 
@@ -499,7 +570,7 @@ def _merge_or_remove_ext_mcp(global_storage_root, ext_roots, ctx, os_tag, dry_ru
         write_json_atomic(cfg_path, data, dry_run=dry_run)
 
 
-def install_vscode(ctx, os_tag, dry_run=False, uninstall=False):
+def install_vscode(ctx, os_tag, dry_run=False, uninstall=False, enable_cbm=True):
     src_skills = os.path.join(REPO_ROOT, "skills")
     home = ctx["home_local"]
     mcp_targets = []
@@ -546,7 +617,7 @@ def install_vscode(ctx, os_tag, dry_run=False, uninstall=False):
             settings_targets.append(os.path.join(home, ".vscode-server-insiders", "data", "Machine", "settings.json"))
 
     for mcp_path in mcp_targets:
-        _merge_or_remove_vscode_mcp(mcp_path, ctx, os_tag, dry_run=dry_run, uninstall=uninstall)
+        _merge_or_remove_vscode_mcp(mcp_path, ctx, os_tag, dry_run=dry_run, uninstall=uninstall, enable_cbm=enable_cbm)
 
     for spath in settings_targets:
         _merge_or_remove_vscode_settings_mcp(spath, ctx, os_tag, dry_run=dry_run, uninstall=uninstall)
@@ -562,19 +633,25 @@ def install_vscode(ctx, os_tag, dry_run=False, uninstall=False):
         sync_skills_dir(src_skills, copilot_skills, dry_run=dry_run)
 
 
-def _merge_or_remove_opencode_dir(oc_dir, ctx, os_tag, dry_run=False, uninstall=False):
+def _merge_or_remove_opencode_dir(oc_dir, ctx, os_tag, dry_run=False, uninstall=False, enable_cbm=True):
     oc_cfg = os.path.join(oc_dir, "opencode.json")
     oc_skills = os.path.join(oc_dir, "skills")
     src_skills = os.path.join(REPO_ROOT, "skills")
+    cbm_bin = get_cbm_bin_path(ctx, os_tag) if enable_cbm else None
 
     if uninstall:
         if os.path.isfile(oc_cfg):
             data = load_json_safe(oc_cfg, {})
             srvs = (data.get("mcp") or {}).get("servers")
-            if isinstance(srvs, dict) and "cluster-hw-llm" in srvs:
-                print(f"[{os_tag}:opencode] uninstall mcp.servers.cluster-hw-llm from {oc_cfg}")
-                del srvs["cluster-hw-llm"]
-                write_json_atomic(oc_cfg, data, dry_run=dry_run)
+            changed = False
+            if isinstance(srvs, dict):
+                for key in ("cluster-hw-llm", "codebase-memory"):
+                    if key in srvs:
+                        print(f"[{os_tag}:opencode] uninstall mcp.servers.{key} from {oc_cfg}")
+                        del srvs[key]
+                        changed = True
+                if changed:
+                    write_json_atomic(oc_cfg, data, dry_run=dry_run)
         remove_skills_dir(oc_skills, dry_run=dry_run)
         return
 
@@ -589,11 +666,16 @@ def _merge_or_remove_opencode_dir(oc_dir, ctx, os_tag, dry_run=False, uninstall=
         "command": ctx["opencode_command"],
         "environment": {"CLUSTER_REPO_ROOT": ctx["repo_str"]},
     }
+    if cbm_bin:
+        data["mcp"]["servers"]["codebase-memory"] = {
+            "type": "local",
+            "command": [cbm_bin],
+        }
     write_json_atomic(oc_cfg, data, dry_run=dry_run)
     sync_skills_dir(src_skills, oc_skills, dry_run=dry_run)
 
 
-def install_opencode(ctx, os_tag, dry_run=False, uninstall=False):
+def install_opencode(ctx, os_tag, dry_run=False, uninstall=False, enable_cbm=True):
     home = ctx["home_local"]
     oc_dirs = []
     if os_tag == "windows":
@@ -609,16 +691,18 @@ def install_opencode(ctx, os_tag, dry_run=False, uninstall=False):
         oc_dirs.append(os.path.join(base_cfg, "opencode"))
 
     for oc_dir in oc_dirs:
-        _merge_or_remove_opencode_dir(oc_dir, ctx, os_tag, dry_run=dry_run, uninstall=uninstall)
+        _merge_or_remove_opencode_dir(oc_dir, ctx, os_tag, dry_run=dry_run, uninstall=uninstall, enable_cbm=enable_cbm)
 
 
-def apply_for_os(os_tag, ctx, targets, dry_run=False, uninstall=False):
+def apply_for_os(os_tag, ctx, targets, dry_run=False, uninstall=False, enable_cbm=True):
+    if enable_cbm and not uninstall:
+        ensure_cbm_binary(ctx, os_tag, dry_run=dry_run)
     if "agy" in targets:
-        install_agy(ctx, os_tag, dry_run=dry_run, uninstall=uninstall)
+        install_agy(ctx, os_tag, dry_run=dry_run, uninstall=uninstall, enable_cbm=enable_cbm)
     if "vscode" in targets:
-        install_vscode(ctx, os_tag, dry_run=dry_run, uninstall=uninstall)
+        install_vscode(ctx, os_tag, dry_run=dry_run, uninstall=uninstall, enable_cbm=enable_cbm)
     if "opencode" in targets:
-        install_opencode(ctx, os_tag, dry_run=dry_run, uninstall=uninstall)
+        install_opencode(ctx, os_tag, dry_run=dry_run, uninstall=uninstall, enable_cbm=enable_cbm)
 
 
 def main(argv=None):
@@ -634,6 +718,7 @@ def main(argv=None):
     ap.add_argument("--clients", default="all", help="Clients for --serving (default: all -> opencode,vscode,continue,lmstudio,env)")
     ap.add_argument("--peer", action="store_true", help="Configure Bidirectional Peer Order Daemon (:1236) + autostart")
     ap.add_argument("--openclaw", action="store_true", help="Install/configure WSL OpenClaw + Active-Standby HA sentinel")
+    ap.add_argument("--no-cbm", action="store_true", help="Skip codebase-memory-mcp binary install and client MCP registration")
     ap.add_argument("--dry-run", action="store_true", help="Print actions without modifying files")
     ap.add_argument("--uninstall", action="store_true", help="Remove installed global plugin/MCP/skills entries")
     ap.add_argument("--doctor", action="store_true", help="Run scripts/doctor.py after installation")
@@ -667,16 +752,17 @@ def main(argv=None):
             )
             sync_workspace_mirrors(dry_run=args.dry_run)
 
+    enable_cbm = not args.no_cbm
     if args.scope in ("all", "user"):
         for os_tag in os_list:
             if os_tag == "windows":
                 if win_ctx is None:
                     print("[warn] Windows host environment not reachable from this machine; skipping --os windows", file=sys.stderr)
                     continue
-                apply_for_os("windows", win_ctx, targets, dry_run=args.dry_run, uninstall=args.uninstall)
+                apply_for_os("windows", win_ctx, targets, dry_run=args.dry_run, uninstall=args.uninstall, enable_cbm=enable_cbm)
             elif os_tag in ("wsl", "linux"):
                 if posix_ctx is not None:
-                    apply_for_os(os_tag, posix_ctx, targets, dry_run=args.dry_run, uninstall=args.uninstall)
+                    apply_for_os(os_tag, posix_ctx, targets, dry_run=args.dry_run, uninstall=args.uninstall, enable_cbm=enable_cbm)
                 elif current_plat == "windows" and wsl_from_win:
                     wsl_bin = cluster_lib.resolve_host_binary("wsl.exe")
                     posix_repo = cluster_lib.normalize_local_path(REPO_ROOT, "wsl")

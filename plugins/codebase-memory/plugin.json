@@ -1,0 +1,12 @@
+{
+  "name": "codebase-memory",
+  "displayName": "Codebase Memory (Knowledge Graph MCP)",
+  "description": "Local pure-C code knowledge graph MCP server (17 tools, 164 languages, Hybrid LSP) for structural symbol search, call-path tracing, and surgical snippet retrieval.",
+  "version": "1.0.0",
+  "author": "cluster-hw-llm-optimization contributors",
+  "homepage": "https://github.com/DeusData/codebase-memory-mcp",
+  "suggestedPrompts": [
+    "Index this repository into codebase-memory and summarize its architecture",
+    "Trace the call path for a target symbol using codebase-memory graph tools"
+  ]
+}

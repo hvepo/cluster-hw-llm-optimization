@@ -115,6 +115,15 @@ def check_json_and_plugin_schema(files):
     with open(rules_path, encoding="utf-8") as f:
         assert not f.read().lstrip().startswith("---"), "Plugin rules/AGENTS.md must not have YAML frontmatter"
 
+    cbm_pj_path = os.path.join(REPO_ROOT, "plugins", "codebase-memory", "plugin.json")
+    cbm_pj = json.load(open(cbm_pj_path, encoding="utf-8"))
+    cbm_extra = set(cbm_pj.keys()) - allowed_plugin_keys
+    assert not cbm_extra, f"Disallowed top-level keys in codebase-memory plugin.json: {cbm_extra}"
+    assert len(cbm_pj.get("suggestedPrompts", [])) <= 3, "codebase-memory plugin.json suggestedPrompts must have at most 3 entries"
+    cbm_rules_path = os.path.join(REPO_ROOT, "plugins", "codebase-memory", "rules", "AGENTS.md")
+    with open(cbm_rules_path, encoding="utf-8") as f:
+        assert not f.read().lstrip().startswith("---"), "codebase-memory rules/AGENTS.md must not have YAML frontmatter"
+
     agents_dir = os.path.join(REPO_ROOT, "plugins", "cluster-hw-llm-optimization", "agents")
     assert os.path.isdir(agents_dir), f"Missing plugin agents directory: {agents_dir}"
     found_agents = {fn for fn in os.listdir(agents_dir) if fn.endswith(".md") and os.path.isfile(os.path.join(agents_dir, fn))}
@@ -349,6 +358,10 @@ def check_install_matrix():
             assert oc_data.get("theme") == "dark"
             assert "other-oc" in oc_data["mcp"]["servers"]
             assert "cluster-hw-llm" in oc_data["mcp"]["servers"]
+            if home_root == posix_home:
+                cbm_agy_mcp = json.load(open(os.path.join(home_root, ".gemini", "config", "plugins", "codebase-memory", "mcp_config.json"), encoding="utf-8"))
+                assert cbm_agy_mcp["mcpServers"]["codebase-memory"]["command"].endswith("/.local/bin/codebase-memory-mcp")
+                assert "codebase-memory" in oc_data["mcp"]["servers"]
 
         for mcp_p in (
             os.path.join(posix_home, ".config", "Code", "User", "mcp.json"),
@@ -400,6 +413,9 @@ def check_install_matrix():
             oc_data = json.load(open(os.path.join(home_root, ".config", "opencode", "opencode.json"), encoding="utf-8"))
             assert "other-oc" in oc_data["mcp"]["servers"]
             assert "cluster-hw-llm" not in oc_data["mcp"]["servers"]
+            if home_root == posix_home:
+                assert not os.path.exists(os.path.join(home_root, ".gemini", "config", "plugins", "codebase-memory"))
+                assert "codebase-memory" not in oc_data["mcp"]["servers"]
         for mcp_p in (
             os.path.join(posix_home, ".config", "Code", "User", "mcp.json"),
             os.path.join(win_appdata, "Code", "User", "mcp.json"),
