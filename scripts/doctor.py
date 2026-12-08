@@ -1378,6 +1378,20 @@ def check_peer_and_openclaw():
             assert telegram_agy_daemon.route_message("/login 4/0AeanS")["code"] == "4/0AeanS"
             assert telegram_agy_daemon.route_message("ping") == {"action": "antigravity", "prompt": "ping"}
             assert telegram_agy_daemon.resolve_default_cwd({}) == os.path.expanduser("~")
+            v_spec = telegram_agy_daemon.extract_media_spec(
+                {"voice": {"file_id": "v123", "file_unique_id": "u123", "duration": 7, "mime_type": "audio/ogg", "file_size": 4096}}
+            )
+            assert v_spec and v_spec["kind"] == "voice" and v_spec["duration"] == 7
+            assert telegram_agy_daemon._choose_media_extension(v_spec, remote_path="voice/file_9.oga") == ".ogg"
+            p_spec = telegram_agy_daemon.extract_media_spec(
+                {"photo": [{"file_id": "small", "width": 90, "height": 90, "file_size": 1000}, {"file_id": "big", "width": 1280, "height": 720, "file_size": 90000}]}
+            )
+            assert p_spec and p_spec["kind"] == "photo" and p_spec["file_id"] == "big"
+            m_prompt = telegram_agy_daemon.build_media_prompt(
+                [{"kind": "voice", "local_path": "/tmp/v.ogg", "mime_type": "audio/ogg", "duration": 7, "downloaded_bytes": 4096}],
+                user_text="",
+            )
+            assert "[Telegram voice message attached]" in m_prompt and "/tmp/v.ogg" in m_prompt and "read_file" in m_prompt
             assert openclaw_ctl.get_responder_mode({}) == "antigravity"
             assert openclaw_ctl.get_responder_mode({"peer": {"openclaw": {"responder": "openclaw"}}}) == "openclaw"
 

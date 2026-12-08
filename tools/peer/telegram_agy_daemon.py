@@ -153,6 +153,322 @@ def start_typing_loop(bot_token, chat_id):
     return stop_event, t
 
 
+MAX_MEDIA_BYTES = 20 * 1024 * 1024
+MEDIA_MAX_AGE_S = 7 * 24 * 3600
+MEDIA_MAX_FILES = 100
+
+_MIME_EXT_MAP = {
+    "audio/ogg": ".ogg",
+    "audio/opus": ".ogg",
+    "audio/mpeg": ".mp3",
+    "audio/mp3": ".mp3",
+    "audio/mp4": ".m4a",
+    "audio/x-m4a": ".m4a",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/flac": ".flac",
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "video/mp4": ".mp4",
+    "video/webm": ".webm",
+    "application/pdf": ".pdf",
+    "text/plain": ".txt",
+}
+
+_KIND_DEFAULT_EXT = {
+    "voice": ".ogg",
+    "audio": ".mp3",
+    "photo": ".jpg",
+    "video": ".mp4",
+    "video_note": ".mp4",
+    "document": ".bin",
+}
+
+_KIND_DEFAULT_MIME = {
+    "voice": "audio/ogg",
+    "audio": "audio/mpeg",
+    "photo": "image/jpeg",
+    "video": "video/mp4",
+    "video_note": "video/mp4",
+    "document": "application/octet-stream",
+}
+
+
+def media_cache_dir(base_dir=None):
+    root = base_dir or openclaw_ctl.state_dir()
+    d = os.path.join(root, "telegram-media")
+    os.makedirs(d, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(d, 0o700)
+        except OSError:
+            pass
+    return d
+
+
+def prune_media_cache(cache_dir, max_age_s=MEDIA_MAX_AGE_S, max_files=MEDIA_MAX_FILES):
+    if not cache_dir or not os.path.isdir(cache_dir):
+        return 0
+    now = time.time()
+    entries = []
+    removed = 0
+    try:
+        for name in os.listdir(cache_dir):
+            path = os.path.join(cache_dir, name)
+            if not os.path.isfile(path):
+                continue
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            if max_age_s > 0 and (now - st.st_mtime) > max_age_s:
+                try:
+                    os.remove(path)
+                    removed += 1
+                    continue
+                except OSError:
+                    pass
+            entries.append((st.st_mtime, path))
+        if max_files > 0 and len(entries) > max_files:
+            entries.sort(key=lambda item: item[0])
+            for _, old_path in entries[: len(entries) - max_files]:
+                try:
+                    os.remove(old_path)
+                    removed += 1
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return removed
+
+
+def extract_media_spec(msg):
+    """Extract normalized attachment metadata from a Telegram message dict, or None."""
+    if not isinstance(msg, dict):
+        return None
+
+    voice = msg.get("voice")
+    if isinstance(voice, dict) and voice.get("file_id"):
+        return {
+            "kind": "voice",
+            "file_id": str(voice["file_id"]),
+            "file_unique_id": str(voice.get("file_unique_id") or ""),
+            "file_name": "",
+            "mime_type": str(voice.get("mime_type") or "audio/ogg"),
+            "duration": voice.get("duration"),
+            "file_size": voice.get("file_size"),
+        }
+
+    audio = msg.get("audio")
+    if isinstance(audio, dict) and audio.get("file_id"):
+        return {
+            "kind": "audio",
+            "file_id": str(audio["file_id"]),
+            "file_unique_id": str(audio.get("file_unique_id") or ""),
+            "file_name": str(audio.get("file_name") or ""),
+            "mime_type": str(audio.get("mime_type") or "audio/mpeg"),
+            "duration": audio.get("duration"),
+            "file_size": audio.get("file_size"),
+            "title": str(audio.get("title") or ""),
+            "performer": str(audio.get("performer") or ""),
+        }
+
+    photos = msg.get("photo")
+    if isinstance(photos, list) and photos:
+        valid_photos = [p for p in photos if isinstance(p, dict) and p.get("file_id")]
+        if valid_photos:
+            best = max(
+                valid_photos,
+                key=lambda p: (int(p.get("file_size") or 0), int(p.get("width") or 0) * int(p.get("height") or 0)),
+            )
+            return {
+                "kind": "photo",
+                "file_id": str(best["file_id"]),
+                "file_unique_id": str(best.get("file_unique_id") or ""),
+                "file_name": "",
+                "mime_type": "image/jpeg",
+                "file_size": best.get("file_size"),
+                "width": best.get("width"),
+                "height": best.get("height"),
+            }
+
+    doc = msg.get("document")
+    if isinstance(doc, dict) and doc.get("file_id"):
+        return {
+            "kind": "document",
+            "file_id": str(doc["file_id"]),
+            "file_unique_id": str(doc.get("file_unique_id") or ""),
+            "file_name": str(doc.get("file_name") or ""),
+            "mime_type": str(doc.get("mime_type") or "application/octet-stream"),
+            "file_size": doc.get("file_size"),
+        }
+
+    video = msg.get("video")
+    if isinstance(video, dict) and video.get("file_id"):
+        return {
+            "kind": "video",
+            "file_id": str(video["file_id"]),
+            "file_unique_id": str(video.get("file_unique_id") or ""),
+            "file_name": str(video.get("file_name") or ""),
+            "mime_type": str(video.get("mime_type") or "video/mp4"),
+            "duration": video.get("duration"),
+            "file_size": video.get("file_size"),
+            "width": video.get("width"),
+            "height": video.get("height"),
+        }
+
+    vnote = msg.get("video_note")
+    if isinstance(vnote, dict) and vnote.get("file_id"):
+        return {
+            "kind": "video_note",
+            "file_id": str(vnote["file_id"]),
+            "file_unique_id": str(vnote.get("file_unique_id") or ""),
+            "file_name": "",
+            "mime_type": "video/mp4",
+            "duration": vnote.get("duration"),
+            "file_size": vnote.get("file_size"),
+        }
+
+    return None
+
+
+def _safe_ext(name):
+    raw_ext = os.path.splitext(str(name or "").strip())[1].lower()
+    if raw_ext and re.fullmatch(r"\.[a-z0-9]{1,8}", raw_ext):
+        return raw_ext
+    return ""
+
+
+def _choose_media_extension(spec, remote_path=""):
+    kind = str((spec or {}).get("kind") or "document")
+    mime = str((spec or {}).get("mime_type") or "").split(";", 1)[0].strip().lower()
+    ext = _safe_ext((spec or {}).get("file_name")) or _safe_ext(remote_path) or _MIME_EXT_MAP.get(mime, "")
+    # Telegram voice notes arrive as Ogg Opus with `.oga`; save as `.ogg` for wider tool compatibility.
+    if kind == "voice" and ext in ("", ".oga"):
+        return ".ogg"
+    return ext or _KIND_DEFAULT_EXT.get(kind, ".bin")
+
+
+def download_telegram_media(bot_token, spec, cache_dir=None, max_bytes=MAX_MEDIA_BYTES, timeout=45):
+    """Download a Telegram media attachment via Bot API `getFile` into a private local cache."""
+    if not isinstance(spec, dict) or not spec.get("file_id"):
+        raise ValueError("Invalid media spec: missing file_id")
+
+    declared_size = spec.get("file_size")
+    if declared_size is not None and int(declared_size) > int(max_bytes):
+        raise RuntimeError(
+            f"File is too large ({int(declared_size) / (1024 * 1024):.1f} MB; Bot API limit is {int(max_bytes) // (1024 * 1024)} MB)."
+        )
+
+    file_info = tg_api_call(bot_token, "getFile", {"file_id": spec["file_id"]}, timeout=20)
+    if not isinstance(file_info, dict) or not file_info.get("file_path"):
+        raise RuntimeError("Telegram getFile did not return a file_path")
+
+    remote_path = str(file_info["file_path"]).lstrip("/")
+    if not remote_path or ".." in remote_path.split("/"):
+        raise RuntimeError("Telegram getFile returned an invalid file_path")
+
+    api_size = file_info.get("file_size")
+    if api_size is not None and int(api_size) > int(max_bytes):
+        raise RuntimeError(
+            f"File is too large ({int(api_size) / (1024 * 1024):.1f} MB; limit is {int(max_bytes) // (1024 * 1024)} MB)."
+        )
+
+    target_dir = cache_dir or media_cache_dir()
+    os.makedirs(target_dir, exist_ok=True)
+    kind = str(spec.get("kind") or "document")
+    ext = _choose_media_extension(spec, remote_path=remote_path)
+    uid_raw = str(spec.get("file_unique_id") or file_info.get("file_unique_id") or spec["file_id"][-12:])
+    safe_uid = re.sub(r"[^A-Za-z0-9_-]", "", uid_raw)[:24] or "media"
+    stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime())
+    filename = f"{stamp}_{kind}_{safe_uid}{ext}"
+    dest_path = os.path.join(target_dir, filename)
+    tmp_path = f"{dest_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+
+    dl_url = f"https://api.telegram.org/file/bot{bot_token}/{remote_path}"
+    total = 0
+    try:
+        req = urllib.request.Request(dl_url, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp, open(tmp_path, "wb") as out_f:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > int(max_bytes):
+                    raise RuntimeError(f"Download exceeded {int(max_bytes) // (1024 * 1024)} MB limit")
+                out_f.write(chunk)
+        os.replace(tmp_path, dest_path)
+        if os.name != "nt":
+            try:
+                os.chmod(dest_path, 0o600)
+            except OSError:
+                pass
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+    prune_media_cache(target_dir)
+    result = dict(spec)
+    result["local_path"] = dest_path
+    result["downloaded_bytes"] = total
+    if not result.get("mime_type"):
+        result["mime_type"] = _KIND_DEFAULT_MIME.get(kind, "application/octet-stream")
+    return result
+
+
+def build_media_prompt(media_items, user_text=""):
+    """Format downloaded Telegram media attachment(s) and optional text/caption for Antigravity."""
+    lines = []
+    for item in media_items or []:
+        kind = str(item.get("kind") or "file")
+        is_reply = bool(item.get("from_reply"))
+        prefix = "Replied-to Telegram" if is_reply else "Telegram"
+        label = {
+            "voice": "voice message",
+            "audio": "audio file",
+            "photo": "photo",
+            "document": "document",
+            "video": "video",
+            "video_note": "video note",
+        }.get(kind, kind)
+        lines.append(f"[{prefix} {label} attached]")
+        lines.append(f"- Local file: {item['local_path']}")
+        if item.get("mime_type"):
+            lines.append(f"- MIME type: {item['mime_type']}")
+        if item.get("file_name"):
+            lines.append(f"- Original name: {item['file_name']}")
+        if item.get("duration") is not None:
+            lines.append(f"- Duration: {item['duration']}s")
+        size_b = item.get("downloaded_bytes") or item.get("file_size")
+        if size_b is not None:
+            kb = float(size_b) / 1024.0
+            lines.append(f"- Size: {kb:.1f} KB" if kb < 1024 else f"- Size: {kb / 1024.0:.2f} MB")
+        if item.get("title") or item.get("performer"):
+            meta = " - ".join(x for x in (item.get("performer"), item.get("title")) if x)
+            lines.append(f"- Track: {meta}")
+
+    if lines:
+        lines.append(
+            "Inspect/listen to the local file(s) above using read_file and respond directly to the user's request."
+        )
+
+    cleaned_text = str(user_text or "").strip()
+    if cleaned_text:
+        if lines:
+            lines.append("")
+            lines.append(f"User message:\n{cleaned_text}")
+        else:
+            lines.append(cleaned_text)
+    return "\n".join(lines).strip()
+
+
 class SessionStore:
     """Persists Telegram update offset and per-chat Antigravity conversation IDs."""
 
@@ -480,7 +796,7 @@ def route_message(text, ctx=None):
         return {
             "action": "reply",
             "text": (
-                "Antigravity Telegram Bridge is active.\n"
+                "Antigravity Telegram Bridge is active (supports text, voice, audio, photos, documents & video).\n"
                 "Commands:\n"
                 "  /new — Start a fresh Antigravity conversation\n"
                 "  /cancel — Abort an in-flight Antigravity turn\n"
@@ -729,15 +1045,41 @@ def run_daemon(repo_root=REPO_ROOT, poll_timeout=25):
         send_message(bot_token, chat_id, f"Could not start OAuth login on {local_node}: {flow.get('error')}")
         return False
 
-    def _start_async_turn(chat_id, prompt_text):
+    def _start_async_turn(chat_id, prompt_text, media_jobs=None):
         cancel_ev = threading.Event()
 
         def _worker():
             conv_id = store.get_conversation_id(chat_id)
             t_stop, t_thread = start_typing_loop(bot_token, chat_id)
+            effective_prompt = str(prompt_text or "").strip()
             try:
+                if media_jobs:
+                    downloaded = []
+                    reply_errors = []
+                    for spec, is_reply in media_jobs:
+                        try:
+                            info = download_telegram_media(bot_token, spec)
+                            info["from_reply"] = bool(is_reply)
+                            downloaded.append(info)
+                        except Exception as exc:
+                            kind_lbl = spec.get("kind") or "media"
+                            print(f"[telegram-agy] media download error ({kind_lbl}): {exc}", flush=True)
+                            if not is_reply:
+                                try:
+                                    send_message(bot_token, chat_id, f"Could not download Telegram {kind_lbl}: {exc}")
+                                except Exception:
+                                    pass
+                                return
+                            reply_errors.append(f"(Note: could not download replied-to {kind_lbl}: {exc})")
+                    if downloaded:
+                        effective_prompt = build_media_prompt(downloaded, user_text=effective_prompt)
+                    if reply_errors:
+                        effective_prompt = (effective_prompt + "\n\n" + "\n".join(reply_errors)).strip()
+                    if not effective_prompt:
+                        return
+
                 res = run_antigravity_turn(
-                    prompt_text,
+                    effective_prompt,
                     conversation_id=conv_id,
                     cwd=cwd,
                     autonomous=autonomous,
@@ -755,7 +1097,7 @@ def run_daemon(repo_root=REPO_ROOT, poll_timeout=25):
 
             if res.get("auth_required"):
                 try:
-                    _send_oauth_prompt(chat_id, pending_prompt=prompt_text)
+                    _send_oauth_prompt(chat_id, pending_prompt=effective_prompt)
                 except Exception as exc:
                     print(f"[telegram-agy] oauth prompt error: {exc}", flush=True)
                 return
@@ -814,11 +1156,16 @@ def run_daemon(repo_root=REPO_ROOT, poll_timeout=25):
                 print("[telegram-agy] ignored message from unauthorized sender", flush=True)
                 continue
 
-            text = msg.get("text") or msg.get("caption") or ""
+            text = (msg.get("text") or msg.get("caption") or "").strip()
+            direct_media = extract_media_spec(msg)
+            reply_media = extract_media_spec(msg.get("reply_to_message") or {})
             route = route_message(text, ctx={"chat_id": chat_id, "local_node": local_node})
             act = route.get("action")
-            if act == "ignore":
+            if act == "ignore" and direct_media is None:
                 continue
+            if direct_media is not None and act == "ignore":
+                act = "antigravity"
+                route = {"action": "antigravity", "prompt": text}
             if act == "reply":
                 try:
                     send_message(bot_token, chat_id, route["text"])
@@ -895,7 +1242,7 @@ def run_daemon(repo_root=REPO_ROOT, poll_timeout=25):
                         pass
                 continue
             if act == "antigravity":
-                if oauth_mgr.is_waiting_for_code():
+                if direct_media is None and oauth_mgr.is_waiting_for_code():
                     res_auth = oauth_mgr.submit_code(route["prompt"])
                     if res_auth.get("ok"):
                         send_message(bot_token, chat_id, f"✅ Antigravity CLI authenticated on {local_node}!")
@@ -912,7 +1259,12 @@ def run_daemon(repo_root=REPO_ROOT, poll_timeout=25):
                     except Exception:
                         pass
                     continue
-                _start_async_turn(chat_id, route["prompt"])
+                media_jobs = []
+                if direct_media is not None:
+                    media_jobs.append((direct_media, False))
+                if reply_media is not None:
+                    media_jobs.append((reply_media, True))
+                _start_async_turn(chat_id, route["prompt"], media_jobs=media_jobs or None)
 
     print("[telegram-agy] stopped cleanly", flush=True)
     return 0
