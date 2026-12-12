@@ -94,30 +94,50 @@ def chunk_text(text, max_len=3900):
     return chunks or [raw[:max_len]]
 
 
-def tg_api_call(bot_token, method, payload=None, timeout=35):
+def tg_api_call(bot_token, method, payload=None, timeout=35, retries=None):
     url = f"https://api.telegram.org/bot{bot_token}/{method}"
     data = None if payload is None else json.dumps(payload).encode("utf-8")
     hdrs = {"Content-Type": "application/json"} if payload is not None else {}
-    req = urllib.request.Request(url, data=data, headers=hdrs, method="POST" if payload is not None else "GET")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            body = json.loads(r.read().decode("utf-8", "replace"))
-    except urllib.error.HTTPError as exc:
-        err_code = exc.code
-        desc = exc.reason or f"HTTP {err_code}"
+    if retries is None:
+        retries = 1 if method in ("getUpdates", "sendChatAction") else 3
+    attempts = max(1, int(retries))
+    last_exc = None
+    body = None
+    for attempt in range(attempts):
+        req = urllib.request.Request(url, data=data, headers=hdrs, method="POST" if payload is not None else "GET")
         try:
-            err_body = json.loads(exc.read().decode("utf-8", "replace"))
-            err_code = err_body.get("error_code", err_code)
-            desc = err_body.get("description") or desc
-        except Exception:
-            pass
-        if int(err_code) == 409:
-            raise TelegramConflictError(f"Telegram {method} 409 Conflict: {desc}") from None
-        raise RuntimeError(f"Telegram {method} failed ({err_code}): {desc}") from None
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Telegram {method} network error: {exc.reason}") from None
-    except Exception as exc:
-        raise RuntimeError(f"Telegram {method} error: {type(exc).__name__}") from None
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                body = json.loads(r.read().decode("utf-8", "replace"))
+            last_exc = None
+            break
+        except urllib.error.HTTPError as exc:
+            err_code = exc.code
+            desc = exc.reason or f"HTTP {err_code}"
+            try:
+                err_body = json.loads(exc.read().decode("utf-8", "replace"))
+                err_code = err_body.get("error_code", err_code)
+                desc = err_body.get("description") or desc
+            except Exception:
+                pass
+            if int(err_code) == 409:
+                raise TelegramConflictError(f"Telegram {method} 409 Conflict: {desc}") from None
+            last_exc = RuntimeError(f"Telegram {method} failed ({err_code}): {desc}")
+            if int(err_code) < 500 or attempt + 1 >= attempts:
+                raise last_exc from None
+        except urllib.error.URLError as exc:
+            last_exc = RuntimeError(f"Telegram {method} network error: {exc.reason}")
+            if attempt + 1 >= attempts:
+                raise last_exc from None
+        except (ConnectionError, TimeoutError, OSError) as exc:
+            last_exc = RuntimeError(f"Telegram {method} network error: {exc}")
+            if attempt + 1 >= attempts:
+                raise last_exc from None
+        except Exception as exc:
+            raise RuntimeError(f"Telegram {method} error: {type(exc).__name__}") from None
+        time.sleep(0.5 * (2 ** attempt))
+
+    if last_exc is not None:
+        raise last_exc from None
 
     if not body.get("ok"):
         err_code = body.get("error_code")
@@ -389,30 +409,42 @@ def download_telegram_media(bot_token, spec, cache_dir=None, max_bytes=MAX_MEDIA
 
     dl_url = f"https://api.telegram.org/file/bot{bot_token}/{remote_path}"
     total = 0
-    try:
-        req = urllib.request.Request(dl_url, method="GET")
-        with urllib.request.urlopen(req, timeout=timeout) as resp, open(tmp_path, "wb") as out_f:
-            while True:
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > int(max_bytes):
-                    raise RuntimeError(f"Download exceeded {int(max_bytes) // (1024 * 1024)} MB limit")
-                out_f.write(chunk)
-        os.replace(tmp_path, dest_path)
-        if os.name != "nt":
+    for attempt in range(3):
+        total = 0
+        try:
+            req = urllib.request.Request(dl_url, method="GET")
+            with urllib.request.urlopen(req, timeout=timeout) as resp, open(tmp_path, "wb") as out_f:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > int(max_bytes):
+                        raise RuntimeError(f"Download exceeded {int(max_bytes) // (1024 * 1024)} MB limit")
+                    out_f.write(chunk)
+            os.replace(tmp_path, dest_path)
+            if os.name != "nt":
+                try:
+                    os.chmod(dest_path, 0o600)
+                except OSError:
+                    pass
+            break
+        except (urllib.error.URLError, ConnectionError, TimeoutError, OSError):
             try:
-                os.chmod(dest_path, 0o600)
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
             except OSError:
                 pass
-    except Exception:
-        try:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-        except OSError:
-            pass
-        raise
+            if attempt + 1 >= 3:
+                raise
+            time.sleep(0.5 * (2 ** attempt))
+        except Exception:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+            raise
 
     prune_media_cache(target_dir)
     result = dict(spec)
