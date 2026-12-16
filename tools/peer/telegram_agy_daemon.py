@@ -679,7 +679,7 @@ def parse_agy_output(stdout, stderr="", returncode=0):
             "conversation_id": None,
             "error": (
                 "Antigravity CLI needs a one-time OAuth login on this node. "
-                "Send /login here on Telegram (or run '~/.gemini/bin/agy -p \"hi\"' in WSL) and reply with the authorization code."
+                "Send /login here on Telegram (or run '~/.gemini/bin/agy --app_data_dir=antigravity -p \"hi\"' in WSL) and reply with the authorization code."
             ),
         }
 
@@ -900,15 +900,32 @@ _OAUTH_URL_RE = re.compile(r"https://accounts\.google\.com/o/oauth2/auth\S+")
 class OAuthFlowManager:
     """Manages an interactive Antigravity CLI OAuth login flow over Telegram."""
 
-    def __init__(self, agy_bin=None, cwd=None):
+    def __init__(
+        self,
+        agy_bin=None,
+        cwd=None,
+        app_data_dir=telegram_conv_sync.APP_DATA_DIR_NAME,
+        project_id=telegram_conv_sync.TELEGRAM_PROJECT_ID,
+    ):
         self.agy_bin = agy_bin
         self.cwd = cwd or os.path.expanduser("~")
+        self.app_data_dir = app_data_dir
+        self.project_id = project_id
         self._lock = threading.Lock()
         self.proc = None
         self.oauth_url = ""
         self.pending_prompt = ""
         self._lines = []
         self._reader_thread = None
+
+    def _build_login_command(self, exe):
+        cmd = [exe]
+        if self.app_data_dir:
+            cmd.append(f"--app_data_dir={self.app_data_dir}")
+        if self.project_id:
+            cmd.extend(["--project", str(self.project_id)])
+        cmd.extend(["-p", "hi"])
+        return cmd
 
     def is_waiting_for_code(self):
         with self._lock:
@@ -930,8 +947,13 @@ class OAuthFlowManager:
         if not exe:
             return {"ok": False, "error": "agy binary not found (~/.gemini/bin/agy)"}
 
+        try:
+            telegram_conv_sync.ensure_app_oauth_token(app_dir_name=self.app_data_dir)
+        except Exception:
+            pass
+
         proc = subprocess.Popen(
-            [exe, "-p", "hi"],
+            self._build_login_command(exe),
             cwd=self.cwd if os.path.isdir(self.cwd) else os.path.expanduser("~"),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -1105,6 +1127,7 @@ def run_daemon(repo_root=REPO_ROOT, poll_timeout=25):
     store = SessionStore(sync_dir=sync_dir)
     try:
         telegram_conv_sync.ensure_telegram_project()
+        telegram_conv_sync.ensure_app_oauth_token()
     except Exception as exc:
         print(f"[telegram-agy] project init warning: {exc}", flush=True)
 
@@ -1182,6 +1205,11 @@ def run_daemon(repo_root=REPO_ROOT, poll_timeout=25):
                     telegram_conv_sync.sync_conversation_bidirectional(conv_id, sync_dir, local_node=local_node)
                 except Exception as exc:
                     print(f"[telegram-agy] pre-turn conv sync warning: {exc}", flush=True)
+
+            try:
+                telegram_conv_sync.ensure_app_oauth_token()
+            except Exception as exc:
+                print(f"[telegram-agy] oauth token warning: {exc}", flush=True)
 
             def _on_proc(p):
                 with turns_lock:

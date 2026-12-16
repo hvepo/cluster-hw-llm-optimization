@@ -1395,6 +1395,23 @@ def check_peer_and_openclaw():
             import telegram_conv_sync  # noqa: E402
             conv_cmd = telegram_agy_daemon.build_agy_command("/bin/agy", "hi", conversation_id="c1")
             assert "--app_data_dir=antigravity" in conv_cmd and "--project" in conv_cmd and telegram_conv_sync.TELEGRAM_PROJECT_ID in conv_cmd
+            login_cmd = telegram_agy_daemon.OAuthFlowManager()._build_login_command("/bin/agy")
+            assert "--app_data_dir=antigravity" in login_cmd and "--project" in login_cmd and telegram_conv_sync.TELEGRAM_PROJECT_ID in login_cmd
+            _orig_gemini_root = telegram_conv_sync.gemini_root
+            try:
+                _fake_gem = os.path.join(tmp, "fake_gemini")
+                os.makedirs(os.path.join(_fake_gem, telegram_conv_sync.CLI_DATA_DIR_NAME), exist_ok=True)
+                with open(os.path.join(_fake_gem, telegram_conv_sync.CLI_DATA_DIR_NAME, "antigravity-oauth-token"), "w", encoding="utf-8") as _tf:
+                    _tf.write('{"token":"dummy"}\n')
+                telegram_conv_sync.gemini_root = lambda: _fake_gem
+                _tok1 = telegram_conv_sync.ensure_app_oauth_token()
+                _tok2 = telegram_conv_sync.ensure_app_oauth_token()
+                assert _tok1["ok"] and _tok1["action"] == "copied"
+                assert _tok2["ok"] and _tok2["action"] == "present"
+                if os.name != "nt":
+                    assert (os.stat(_tok1["path"]).st_mode & 0o777) == 0o600
+            finally:
+                telegram_conv_sync.gemini_root = _orig_gemini_root
             assert openclaw_ctl.get_responder_mode({}) == "antigravity"
             assert openclaw_ctl.get_responder_mode({"peer": {"openclaw": {"responder": "openclaw"}}}) == "openclaw"
 

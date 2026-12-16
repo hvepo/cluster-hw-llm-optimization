@@ -65,6 +65,46 @@ def ensure_telegram_project(project_id=TELEGRAM_PROJECT_ID, project_name=TELEGRA
     return proj_path
 
 
+def ensure_app_oauth_token(app_dir_name=APP_DATA_DIR_NAME, cli_dir_name=CLI_DATA_DIR_NAME):
+    """Ensure Desktop App dir has a copy of the CLI OAuth token (without logging token contents)."""
+    src = os.path.join(app_data_root(cli_dir_name), "antigravity-oauth-token")
+    dst = os.path.join(app_data_root(app_dir_name), "antigravity-oauth-token")
+    try:
+        if os.path.isfile(dst) and os.path.getsize(dst) > 0:
+            return {"ok": True, "action": "present", "path": dst}
+    except OSError:
+        pass
+    try:
+        if not (os.path.isfile(src) and os.path.getsize(src) > 0):
+            return {"ok": False, "action": "missing_source", "path": dst}
+    except OSError:
+        return {"ok": False, "action": "missing_source", "path": dst}
+
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    tmp = f"{dst}.{os.getpid()}.tmp"
+    try:
+        shutil.copy2(src, tmp)
+        if os.name != "nt":
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+        os.replace(tmp, dst)
+        if os.name != "nt":
+            try:
+                os.chmod(dst, 0o600)
+            except OSError:
+                pass
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    return {"ok": True, "action": "copied", "path": dst}
+
+
 def is_conversation_locked(conv_id, app_dir_name=APP_DATA_DIR_NAME):
     """Return True if an active Antigravity turn holds the OS flock on presence/<conv_id>.lock."""
     lock_path = os.path.join(app_data_root(app_dir_name), "presence", f"{conv_id}.lock")
@@ -156,6 +196,12 @@ def rewrite_project_id_in_db(db_path, new_project_id=TELEGRAM_PROJECT_ID):
                 updated = bytes(blob).replace(_OLD_PROJ_WIRE, new_wire)
                 con.execute("UPDATE trajectory_metadata_blob SET data=? WHERE rowid=?", (updated, rowid))
                 changed = True
+        try:
+            cur = con.execute("UPDATE trajectory_meta SET source=1 WHERE source=17")
+            if cur.rowcount and cur.rowcount > 0:
+                changed = True
+        except sqlite3.Error:
+            pass
         if changed:
             con.commit()
     finally:
@@ -200,7 +246,7 @@ def refresh_app_summary_index(conv_id, project_id=TELEGRAM_PROJECT_ID, title=Non
     try:
         con = sqlite3.connect(sum_db, timeout=5.0)
         exists = con.execute(
-            "SELECT conversation_id, title, step_count FROM conversation_summaries WHERE conversation_id=?",
+            "SELECT conversation_id, title, step_count, raw_summary FROM conversation_summaries WHERE conversation_id=?",
             (conv_id,),
         ).fetchone()
         now_iso = time.strftime("%Y-%m-%d %H:%M:%S+00:00", time.gmtime())
@@ -208,10 +254,13 @@ def refresh_app_summary_index(conv_id, project_id=TELEGRAM_PROJECT_ID, title=Non
         eff_title = title or (exists[1] if exists and exists[1] else "Telegram Bridge — Antigravity")
         eff_steps = int(step_count) if step_count is not None else (int(exists[2]) if exists else 0)
         if exists:
+            raw_sum = exists[3]
+            if isinstance(raw_sum, (bytes, bytearray)) and _OLD_PROJ_WIRE in raw_sum and len(project_id.encode("ascii")) == len("default-cli-project"):
+                raw_sum = bytes(raw_sum).replace(_OLD_PROJ_WIRE, b"\x92\x01\x13" + project_id.encode("ascii"))
             con.execute(
-                "UPDATE conversation_summaries SET project_id=?, app_data_dir=?, title=?, step_count=?, last_modified_time=? "
+                "UPDATE conversation_summaries SET project_id=?, app_data_dir=?, source='', title=?, step_count=?, last_modified_time=?, raw_summary=? "
                 "WHERE conversation_id=?",
-                (project_id, app_dir_name, eff_title, eff_steps, now_iso, conv_id),
+                (project_id, app_dir_name, eff_title, eff_steps, now_iso, raw_sum, conv_id),
             )
         else:
             con.execute(
@@ -251,9 +300,29 @@ def _nudge_agy_index(app_dir_name=APP_DATA_DIR_NAME):
         pass
 
 
+def _archive_cli_copy(conv_id, cli_dir_name=CLI_DATA_DIR_NAME):
+    """Move migrated CLI DB files out of antigravity-cli/conversations so language_server won't re-index them."""
+    cli_root = app_data_root(cli_dir_name)
+    conv_dir = os.path.join(cli_root, "conversations")
+    backup_dir = os.path.join(cli_root, "migrated-backup")
+    moved = []
+    for suf in (".db", ".db-wal", ".db-shm"):
+        src = os.path.join(conv_dir, f"{conv_id}{suf}")
+        if os.path.exists(src):
+            os.makedirs(backup_dir, exist_ok=True)
+            dst = os.path.join(backup_dir, f"{conv_id}{suf}")
+            try:
+                shutil.move(src, dst)
+                moved.append(src)
+            except OSError:
+                pass
+    return moved
+
+
 def migrate_cli_conversation_to_app(conv_id, project_id=TELEGRAM_PROJECT_ID):
     """One-time safe migration of an existing antigravity-cli conversation into ~/.gemini/antigravity/."""
     ensure_telegram_project(project_id=project_id)
+    ensure_app_oauth_token()
     cli_root = app_data_root(CLI_DATA_DIR_NAME)
     app_root = app_data_root(APP_DATA_DIR_NAME)
     src_db = os.path.join(cli_root, "conversations", f"{conv_id}.db")
@@ -264,7 +333,14 @@ def migrate_cli_conversation_to_app(conv_id, project_id=TELEGRAM_PROJECT_ID):
     cli_steps = read_step_count(src_db)
     app_steps = read_step_count(dst_db)
     if app_steps >= cli_steps and app_steps > 0:
-        return {"ok": True, "migrated": False, "steps": app_steps}
+        if is_conversation_locked(conv_id, APP_DATA_DIR_NAME):
+            return {"ok": False, "reason": "app_conv_locked"}
+        rewrote = rewrite_project_id_in_db(dst_db, new_project_id=project_id)
+        archived = _archive_cli_copy(conv_id)
+        refresh_app_summary_index(conv_id, project_id=project_id, step_count=app_steps)
+        if archived:
+            _nudge_agy_index(APP_DATA_DIR_NAME)
+        return {"ok": True, "migrated": False, "steps": app_steps, "rewrote_project_id": rewrote, "archived_cli": bool(archived)}
     if is_conversation_locked(conv_id, APP_DATA_DIR_NAME):
         return {"ok": False, "reason": "app_conv_locked"}
 
@@ -285,9 +361,10 @@ def migrate_cli_conversation_to_app(conv_id, project_id=TELEGRAM_PROJECT_ID):
         shutil.copy2(src_ann, dst_ann)
 
     _copy_tree_safe(os.path.join(cli_root, "brain", conv_id), os.path.join(app_root, "brain", conv_id))
+    archived = _archive_cli_copy(conv_id)
     refresh_app_summary_index(conv_id, project_id=project_id, step_count=cli_steps)
     _nudge_agy_index(APP_DATA_DIR_NAME)
-    return {"ok": True, "migrated": True, "steps": cli_steps, "rewrote_project_id": rewrote}
+    return {"ok": True, "migrated": True, "steps": cli_steps, "rewrote_project_id": rewrote, "archived_cli": bool(archived)}
 
 
 def _ensure_sync_dir_mounted(sync_dir):
@@ -327,6 +404,7 @@ def sync_conversation_bidirectional(conv_id, sync_dir, local_node="torre", proje
         return {"ok": False, "action": "noop", "reason": "missing_conv_or_sync_dir"}
 
     ensure_telegram_project(project_id=project_id)
+    ensure_app_oauth_token()
     app_root = app_data_root(APP_DATA_DIR_NAME)
     local_db = os.path.join(app_root, "conversations", f"{conv_id}.db")
     local_ann = os.path.join(app_root, "annotations", f"{conv_id}.pbtxt")
@@ -376,6 +454,12 @@ def sync_conversation_bidirectional(conv_id, sync_dir, local_node="torre", proje
             json.dump(meta, f, indent=2)
             f.write("\n")
         os.replace(tmp_meta, shared_meta_path)
+        refresh_app_summary_index(
+            conv_id,
+            project_id=project_id,
+            title=meta["title"],
+            step_count=local_steps,
+        )
         return {"ok": True, "action": "pushed", "local_steps": local_steps, "shared_steps": local_steps}
 
     if shared_steps > local_steps and os.path.isfile(shared_db):
@@ -434,6 +518,7 @@ def list_tracked_conversation_ids(sync_dir):
 
 def sync_all_telegram_conversations(sync_dir, local_node="torre", project_id=TELEGRAM_PROJECT_ID):
     """Sync all tracked Telegram conversations bidirectionally."""
+    ensure_app_oauth_token()
     results = {}
     for cid in list_tracked_conversation_ids(sync_dir):
         try:
