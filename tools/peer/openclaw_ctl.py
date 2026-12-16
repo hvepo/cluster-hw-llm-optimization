@@ -30,6 +30,7 @@ if TOOLS_DIR not in sys.path:
 
 import catalog  # noqa: E402
 import cluster_lib  # noqa: E402
+import telegram_conv_sync  # noqa: E402
 
 
 def state_dir():
@@ -924,6 +925,8 @@ def run_sentinel_loop(cfg, once=False):
     store = get_lease_store(cfg)
     failures = 0
     last_state = None
+    sync_dir = resolve_sync_dir(cfg)
+    sync_tick = 0
 
     with open(_sentinel_pid_file(), "w", encoding="utf-8") as f:
         f.write(str(os.getpid()))
@@ -978,6 +981,16 @@ def run_sentinel_loop(cfg, once=False):
                     res = cmd_start(cfg, force=True, manual_leader=manual)
                     _sentinel_log(f"failover start res_ok={res.get('ok')} pid={res.get('pid')} err={res.get('error')}")
                     last_state = "standby_failover"
+
+        if sync_dir and (sync_tick % 3 == 0):
+            try:
+                sres = telegram_conv_sync.sync_all_telegram_conversations(sync_dir, local_node=local_node)
+                for cid, info in (sres or {}).items():
+                    if info.get("action") in ("pushed", "pulled"):
+                        _sentinel_log(f"conv-sync {cid[:8]} action={info['action']} steps={info.get('local_steps')}")
+            except Exception as exc:
+                _sentinel_log(f"conv-sync error: {exc}")
+        sync_tick += 1
 
         if once:
             break
@@ -1145,6 +1158,8 @@ def main(argv=None):
     pt.add_argument("--chat-id", default=None)
     psy = sub.add_parser("sync-secrets")
     psy.add_argument("--to", required=True, help="Target sibling node (e.g. portatil or torre)")
+    psc = sub.add_parser("sync-conv")
+    psc.add_argument("--migrate", action="store_true", help="Migrate existing antigravity-cli Telegram convs into antigravity app dir first")
 
     args = ap.parse_args(argv)
     cfg = cluster_lib.load_cluster_config(REPO_ROOT)
@@ -1175,6 +1190,15 @@ def main(argv=None):
         res = send_telegram_reply(args.message, chat_id=args.chat_id)
     elif args.cmd == "sync-secrets":
         res = cmd_sync_secrets(cfg, target_node=args.to)
+    elif args.cmd == "sync-conv":
+        sdir = resolve_sync_dir(cfg)
+        lnode = cfg.get("local_node", "torre")
+        migrated = {}
+        if args.migrate:
+            for cid in telegram_conv_sync.list_tracked_conversation_ids(sdir):
+                migrated[cid] = telegram_conv_sync.migrate_cli_conversation_to_app(cid)
+        synced = telegram_conv_sync.sync_all_telegram_conversations(sdir, local_node=lnode)
+        res = {"ok": True, "node": lnode, "migrated": migrated, "synced": synced}
     else:
         return 1
 

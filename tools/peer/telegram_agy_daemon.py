@@ -32,6 +32,7 @@ for _d in (PEER_DIR, TOOLS_DIR):
 import cluster_lib  # noqa: E402
 import openclaw_ctl  # noqa: E402
 import peer_ctl  # noqa: E402
+import telegram_conv_sync  # noqa: E402
 
 
 class TelegramConflictError(RuntimeError):
@@ -611,8 +612,22 @@ def resolve_default_cwd(cfg=None):
     return expanded if os.path.isdir(expanded) else os.path.expanduser("~")
 
 
-def build_agy_command(agy_bin, prompt, conversation_id=None, autonomous=True, model=None, mode=None):
-    cmd = [agy_bin, "-p", prompt, "--output-format", "json"]
+def build_agy_command(
+    agy_bin,
+    prompt,
+    conversation_id=None,
+    autonomous=True,
+    model=None,
+    mode=None,
+    app_data_dir=telegram_conv_sync.APP_DATA_DIR_NAME,
+    project_id=telegram_conv_sync.TELEGRAM_PROJECT_ID,
+):
+    cmd = [agy_bin]
+    if app_data_dir:
+        cmd.append(f"--app_data_dir={app_data_dir}")
+    if project_id:
+        cmd.extend(["--project", str(project_id)])
+    cmd.extend(["-p", prompt, "--output-format", "json"])
     if autonomous:
         cmd.append("--dangerously-skip-permissions")
     if mode and str(mode).strip().lower() not in ("", "auto", "default"):
@@ -695,7 +710,7 @@ _OAUTH_ABORT_LINE_RE = re.compile(
 )
 
 
-def _run_agy_subprocess(cmd, work_dir, timeout_s, cancel_event=None):
+def _run_agy_subprocess(cmd, work_dir, timeout_s, cancel_event=None, on_proc=None):
     proc = subprocess.Popen(
         cmd,
         cwd=work_dir,
@@ -706,6 +721,11 @@ def _run_agy_subprocess(cmd, work_dir, timeout_s, cancel_event=None):
         bufsize=1,
         start_new_session=(os.name != "nt"),
     )
+    if on_proc is not None:
+        try:
+            on_proc(proc)
+        except Exception:
+            pass
     out_chunks = []
     auth_abort = threading.Event()
 
@@ -722,28 +742,45 @@ def _run_agy_subprocess(cmd, work_dir, timeout_s, cancel_event=None):
     rt.start()
 
     deadline = time.monotonic() + float(timeout_s)
-    while True:
-        if auth_abort.is_set():
-            _terminate_proc(proc)
-            rt.join(timeout=1.0)
-            return 1, "".join(out_chunks), "Authentication required", None
-        if cancel_event is not None and cancel_event.is_set():
-            _terminate_proc(proc)
-            rt.join(timeout=1.0)
-            return None, "", "", "Cancelled by user (/cancel)"
-        if proc.poll() is not None:
-            rt.join(timeout=2.0)
-            return proc.returncode, "".join(out_chunks), "", None
-        rem = deadline - time.monotonic()
-        if rem <= 0:
-            _terminate_proc(proc)
-            rt.join(timeout=1.0)
-            return None, "", "", f"Antigravity timed out after {timeout_s}s"
-        time.sleep(min(0.15, max(0.02, rem)))
+    try:
+        while True:
+            if auth_abort.is_set():
+                _terminate_proc(proc)
+                rt.join(timeout=1.0)
+                return 1, "".join(out_chunks), "Authentication required", None
+            if cancel_event is not None and cancel_event.is_set():
+                _terminate_proc(proc)
+                rt.join(timeout=1.0)
+                return None, "", "", "Cancelled by user (/cancel)"
+            if proc.poll() is not None:
+                rt.join(timeout=2.0)
+                return proc.returncode, "".join(out_chunks), "", None
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                _terminate_proc(proc)
+                rt.join(timeout=1.0)
+                return None, "", "", f"Antigravity timed out after {timeout_s}s"
+            time.sleep(min(0.15, max(0.02, rem)))
+    finally:
+        if on_proc is not None:
+            try:
+                on_proc(None)
+            except Exception:
+                pass
+
+
+def _close_proc_pipes(proc):
+    for stream in (getattr(proc, "stdout", None), getattr(proc, "stdin", None)):
+        if stream is not None:
+            try:
+                stream.close()
+            except Exception:
+                pass
 
 
 def _terminate_proc(proc):
     if proc.poll() is not None:
+        _close_proc_pipes(proc)
         return
     try:
         if os.name != "nt" and hasattr(os, "killpg"):
@@ -753,7 +790,7 @@ def _terminate_proc(proc):
     except Exception:
         pass
     try:
-        proc.communicate(timeout=1.0)
+        proc.wait(timeout=1.0)
     except Exception:
         try:
             if os.name != "nt" and hasattr(os, "killpg"):
@@ -763,9 +800,10 @@ def _terminate_proc(proc):
         except Exception:
             pass
         try:
-            proc.communicate(timeout=0.5)
+            proc.wait(timeout=0.5)
         except Exception:
             pass
+    _close_proc_pipes(proc)
 
 
 def run_antigravity_turn(
@@ -779,6 +817,7 @@ def run_antigravity_turn(
     agy_bin=None,
     local_node="torre",
     cancel_event=None,
+    on_proc=None,
 ):
     exe = agy_bin or find_agy_bin()
     if not exe:
@@ -788,26 +827,30 @@ def run_antigravity_turn(
     if not os.path.isdir(work_dir):
         work_dir = os.path.expanduser("~")
 
+    t_start = time.monotonic()
     framed_prompt = build_telegram_prompt(prompt, local_node=local_node, is_new_session=not bool(conversation_id))
     cmd = build_agy_command(exe, framed_prompt, conversation_id=conversation_id, autonomous=autonomous, model=model, mode=mode)
     try:
-        rc, out_s, err_s, abort_err = _run_agy_subprocess(cmd, work_dir, timeout_s, cancel_event=cancel_event)
+        rc, out_s, err_s, abort_err = _run_agy_subprocess(cmd, work_dir, timeout_s, cancel_event=cancel_event, on_proc=on_proc)
         if abort_err:
             return {"ok": False, "text": "", "conversation_id": conversation_id, "error": abort_err}
     except Exception as exc:
         return {"ok": False, "text": "", "conversation_id": conversation_id, "error": str(exc)}
 
     res = parse_agy_output(out_s, err_s, rc)
+    if cancel_event is not None and cancel_event.is_set():
+        return res
     if (
         not res["ok"]
         and conversation_id
         and "oauth login" not in res["error"].lower()
         and any(k in res["error"].lower() for k in ("conversation", "session", "not found", "unknown"))
     ):
+        rem_timeout = max(10.0, float(timeout_s) - (time.monotonic() - t_start))
         fresh_prompt = build_telegram_prompt(prompt, local_node=local_node, is_new_session=True)
         fresh_cmd = build_agy_command(exe, fresh_prompt, conversation_id=None, autonomous=autonomous, model=model, mode=mode)
         try:
-            rc2, out2, err2, abort2 = _run_agy_subprocess(fresh_cmd, work_dir, timeout_s, cancel_event=cancel_event)
+            rc2, out2, err2, abort2 = _run_agy_subprocess(fresh_cmd, work_dir, rem_timeout, cancel_event=cancel_event, on_proc=on_proc)
             if not abort2:
                 return parse_agy_output(out2, err2, rc2)
         except Exception:
@@ -1006,10 +1049,25 @@ def _resolve_takeover_target(cfg, local_node, requested_node=""):
     return req, None
 
 
-def format_status_reply(cfg, store, chat_id):
+def _prompt_preview(text, max_len=60):
+    collapsed = " ".join(str(text or "").split())
+    if not collapsed:
+        return "(media/empty)"
+    if len(collapsed) <= max_len:
+        return collapsed
+    return collapsed[: max(1, max_len - 3)].rstrip() + "..."
+
+
+def format_status_reply(cfg, store, chat_id, active_turn=None, queued_count=0):
     local_node = cfg.get("local_node") or "torre"
     conv_id = store.get_conversation_id(chat_id)
     conv_short = f"{conv_id[:8]}..." if conv_id else "none"
+    task_line = "Task: idle"
+    if active_turn and (active_turn.get("thread") is None or active_turn["thread"].is_alive()):
+        elapsed = int(max(0, time.time() - float(active_turn.get("started_at") or time.time())))
+        preview = active_turn.get("prompt_preview") or "(running)"
+        cancelling = " (cancelling)" if (active_turn.get("cancel") and active_turn["cancel"].is_set()) else ""
+        task_line = f'Task: running ({elapsed}s){cancelling} — "{preview}"'
     peer_lines = []
     try:
         st = peer_ctl.collect_status(cfg)
@@ -1018,12 +1076,16 @@ def format_status_reply(cfg, store, chat_id):
             peer_lines.append(f"- {nname}: {state}")
     except Exception as exc:
         peer_lines.append(f"- status check error: {exc}")
-    return (
-        f"Active Leader: {local_node}\n"
-        "Responder: antigravity (full permissions, cwd=~)\n"
-        f"Session: {conv_short}\n"
-        "Peers:\n" + "\n".join(peer_lines)
-    )
+    lines = [
+        f"Active Leader: {local_node}",
+        "Responder: antigravity (full permissions, cwd=~)",
+        f"Session: {conv_short}",
+        task_line,
+    ]
+    if queued_count > 0:
+        lines.append(f"Queued: {int(queued_count)}")
+    lines.append("Peers:\n" + "\n".join(peer_lines))
+    return "\n".join(lines)
 
 
 def run_daemon(repo_root=REPO_ROOT, poll_timeout=25):
@@ -1041,6 +1103,10 @@ def run_daemon(repo_root=REPO_ROOT, poll_timeout=25):
     bot_token = tg_cfg["bot_token"]
     allow_from = tg_cfg["allow_from"]
     store = SessionStore(sync_dir=sync_dir)
+    try:
+        telegram_conv_sync.ensure_telegram_project()
+    except Exception as exc:
+        print(f"[telegram-agy] project init warning: {exc}", flush=True)
 
     stop_event = threading.Event()
 
@@ -1056,7 +1122,9 @@ def run_daemon(repo_root=REPO_ROOT, poll_timeout=25):
         flush=True,
     )
 
+    MAX_PENDING_PER_CHAT = 10
     active_turns = {}
+    pending_turns = {}
     turns_lock = threading.Lock()
     oauth_mgr = OAuthFlowManager(cwd=cwd)
 
@@ -1077,75 +1145,173 @@ def run_daemon(repo_root=REPO_ROOT, poll_timeout=25):
         send_message(bot_token, chat_id, f"Could not start OAuth login on {local_node}: {flow.get('error')}")
         return False
 
+    def _run_single_turn(chat_id, turn_state, prompt_text, media_jobs=None):
+        conv_id = store.get_conversation_id(chat_id)
+        t_stop, t_thread = start_typing_loop(bot_token, chat_id)
+        effective_prompt = str(prompt_text or "").strip()
+        cancel_ev = turn_state["cancel"]
+        res = None
+        try:
+            if media_jobs:
+                downloaded = []
+                reply_errors = []
+                for spec, is_reply in media_jobs:
+                    try:
+                        info = download_telegram_media(bot_token, spec)
+                        info["from_reply"] = bool(is_reply)
+                        downloaded.append(info)
+                    except Exception as exc:
+                        kind_lbl = spec.get("kind") or "media"
+                        print(f"[telegram-agy] media download error ({kind_lbl}): {exc}", flush=True)
+                        if not is_reply:
+                            try:
+                                send_message(bot_token, chat_id, f"Could not download Telegram {kind_lbl}: {exc}")
+                            except Exception:
+                                pass
+                            return
+                        reply_errors.append(f"(Note: could not download replied-to {kind_lbl}: {exc})")
+                if downloaded:
+                    effective_prompt = build_media_prompt(downloaded, user_text=effective_prompt)
+                if reply_errors:
+                    effective_prompt = (effective_prompt + "\n\n" + "\n".join(reply_errors)).strip()
+                if not effective_prompt:
+                    return
+
+            if conv_id and sync_dir:
+                try:
+                    telegram_conv_sync.sync_conversation_bidirectional(conv_id, sync_dir, local_node=local_node)
+                except Exception as exc:
+                    print(f"[telegram-agy] pre-turn conv sync warning: {exc}", flush=True)
+
+            def _on_proc(p):
+                with turns_lock:
+                    if active_turns.get(chat_id) is turn_state:
+                        turn_state["proc"] = p
+
+            res = run_antigravity_turn(
+                effective_prompt,
+                conversation_id=conv_id,
+                cwd=cwd,
+                autonomous=autonomous,
+                model=model,
+                mode=mode,
+                timeout_s=timeout_s,
+                local_node=local_node,
+                cancel_event=cancel_ev,
+                on_proc=_on_proc,
+            )
+        except Exception as exc:
+            print(f"[telegram-agy] turn error: {exc}", flush=True)
+            res = {"ok": False, "text": "", "conversation_id": conv_id, "error": str(exc)}
+        finally:
+            t_stop.set()
+            t_thread.join(timeout=1.0)
+            with turns_lock:
+                if active_turns.get(chat_id) is turn_state:
+                    turn_state["proc"] = None
+
+        if res is None:
+            return
+        if res.get("auth_required"):
+            try:
+                _send_oauth_prompt(chat_id, pending_prompt=effective_prompt)
+            except Exception as exc:
+                print(f"[telegram-agy] oauth prompt error: {exc}", flush=True)
+            return
+
+        final_conv_id = res.get("conversation_id") or conv_id
+        if res.get("conversation_id"):
+            store.set_conversation_id(chat_id, res["conversation_id"])
+        reply_text = res["text"] if res.get("ok") else f"Antigravity error: {res.get('error') or 'unknown error'}"
+        try:
+            send_message(bot_token, chat_id, reply_text)
+        except Exception as exc:
+            print(f"[telegram-agy] reply send error: {exc}", flush=True)
+        if final_conv_id and sync_dir:
+            def _post_sync(cid=final_conv_id):
+                try:
+                    sres = telegram_conv_sync.sync_conversation_bidirectional(cid, sync_dir, local_node=local_node)
+                    if sres.get("action") == "pushed":
+                        sib, _ = _resolve_takeover_target(cfg, local_node, "")
+                        if sib and openclaw_ctl._probe_node_peer(cfg, sib, timeout=1.5):
+                            peer_ctl.exec_command(
+                                cfg,
+                                sib,
+                                "cluster-telegram sync-conv",
+                                target_os="wsl",
+                                timeout_s=30,
+                                wait_s=0.0,
+                                queue_if_offline=False,
+                            )
+                except Exception as exc:
+                    print(f"[telegram-agy] post-turn conv sync warning: {exc}", flush=True)
+
+            threading.Thread(target=_post_sync, daemon=True, name="tg-conv-sync").start()
+
     def _start_async_turn(chat_id, prompt_text, media_jobs=None):
-        cancel_ev = threading.Event()
+        turn_state = {
+            "thread": None,
+            "cancel": threading.Event(),
+            "started_at": time.time(),
+            "prompt_preview": _prompt_preview(prompt_text),
+            "proc": None,
+            "cancelled_at": None,
+        }
 
         def _worker():
-            conv_id = store.get_conversation_id(chat_id)
-            t_stop, t_thread = start_typing_loop(bot_token, chat_id)
-            effective_prompt = str(prompt_text or "").strip()
+            cur_prompt = prompt_text
+            cur_media = media_jobs
             try:
-                if media_jobs:
-                    downloaded = []
-                    reply_errors = []
-                    for spec, is_reply in media_jobs:
-                        try:
-                            info = download_telegram_media(bot_token, spec)
-                            info["from_reply"] = bool(is_reply)
-                            downloaded.append(info)
-                        except Exception as exc:
-                            kind_lbl = spec.get("kind") or "media"
-                            print(f"[telegram-agy] media download error ({kind_lbl}): {exc}", flush=True)
-                            if not is_reply:
-                                try:
-                                    send_message(bot_token, chat_id, f"Could not download Telegram {kind_lbl}: {exc}")
-                                except Exception:
-                                    pass
-                                return
-                            reply_errors.append(f"(Note: could not download replied-to {kind_lbl}: {exc})")
-                    if downloaded:
-                        effective_prompt = build_media_prompt(downloaded, user_text=effective_prompt)
-                    if reply_errors:
-                        effective_prompt = (effective_prompt + "\n\n" + "\n".join(reply_errors)).strip()
-                    if not effective_prompt:
-                        return
-
-                res = run_antigravity_turn(
-                    effective_prompt,
-                    conversation_id=conv_id,
-                    cwd=cwd,
-                    autonomous=autonomous,
-                    model=model,
-                    mode=mode,
-                    timeout_s=timeout_s,
-                    local_node=local_node,
-                    cancel_event=cancel_ev,
-                )
+                while not stop_event.is_set():
+                    _run_single_turn(chat_id, turn_state, cur_prompt, media_jobs=cur_media)
+                    if stop_event.is_set():
+                        break
+                    with turns_lock:
+                        if active_turns.get(chat_id) is not turn_state:
+                            break
+                        q = pending_turns.get(chat_id)
+                        if not q:
+                            active_turns.pop(chat_id, None)
+                            break
+                        nxt = q.pop(0)
+                        if not q:
+                            pending_turns.pop(chat_id, None)
+                        turn_state["cancel"] = threading.Event()
+                        turn_state["started_at"] = time.time()
+                        turn_state["prompt_preview"] = _prompt_preview(nxt.get("prompt"))
+                        turn_state["proc"] = None
+                        turn_state["cancelled_at"] = None
+                        cur_prompt = nxt.get("prompt") or ""
+                        cur_media = nxt.get("media_jobs")
             finally:
-                t_stop.set()
-                t_thread.join(timeout=1.0)
                 with turns_lock:
-                    active_turns.pop(chat_id, None)
-
-            if res.get("auth_required"):
-                try:
-                    _send_oauth_prompt(chat_id, pending_prompt=effective_prompt)
-                except Exception as exc:
-                    print(f"[telegram-agy] oauth prompt error: {exc}", flush=True)
-                return
-
-            if res.get("conversation_id"):
-                store.set_conversation_id(chat_id, res["conversation_id"])
-            reply_text = res["text"] if res.get("ok") else f"Antigravity error: {res.get('error') or 'unknown error'}"
-            try:
-                send_message(bot_token, chat_id, reply_text)
-            except Exception as exc:
-                print(f"[telegram-agy] reply send error: {exc}", flush=True)
+                    if active_turns.get(chat_id) is turn_state:
+                        active_turns.pop(chat_id, None)
 
         th = threading.Thread(target=_worker, daemon=True, name=f"tg-agy-{chat_id}")
+        turn_state["thread"] = th
         with turns_lock:
-            active_turns[chat_id] = {"thread": th, "cancel": cancel_ev, "started_at": time.time()}
+            active_turns[chat_id] = turn_state
         th.start()
+
+    def _abort_chat_turns(chat_id):
+        with turns_lock:
+            cur_turn = active_turns.get(chat_id)
+            dropped = len(pending_turns.pop(chat_id, []))
+            proc = cur_turn.get("proc") if cur_turn else None
+            is_alive = bool(cur_turn and cur_turn["thread"] and cur_turn["thread"].is_alive())
+            if is_alive:
+                cur_turn["cancel"].set()
+                prev_cancelled_at = cur_turn.get("cancelled_at")
+                if prev_cancelled_at is not None and (time.time() - prev_cancelled_at) > 5.0:
+                    active_turns.pop(chat_id, None)
+                elif prev_cancelled_at is None:
+                    cur_turn["cancelled_at"] = time.time()
+            else:
+                active_turns.pop(chat_id, None)
+        if is_alive and proc is not None:
+            _terminate_proc(proc)
+        return is_alive, dropped
 
     while not stop_event.is_set():
         offset = store.get_offset()
@@ -1206,11 +1372,11 @@ def run_daemon(repo_root=REPO_ROOT, poll_timeout=25):
                 continue
             if act == "cancel":
                 oauth_mgr.cancel()
-                with turns_lock:
-                    cur_turn = active_turns.get(chat_id)
-                if cur_turn and cur_turn["thread"].is_alive():
-                    cur_turn["cancel"].set()
-                    msg_txt = "Cancelling active Antigravity task..."
+                is_alive, dropped = _abort_chat_turns(chat_id)
+                if is_alive:
+                    msg_txt = "Cancelling active Antigravity task..." + (f" (cleared {dropped} queued)" if dropped > 0 else "")
+                elif dropped > 0:
+                    msg_txt = f"Cleared {dropped} queued task(s)."
                 else:
                     msg_txt = "No active task to cancel."
                 try:
@@ -1233,10 +1399,7 @@ def run_daemon(repo_root=REPO_ROOT, poll_timeout=25):
                 continue
             if act == "reset":
                 oauth_mgr.cancel()
-                with turns_lock:
-                    cur_turn = active_turns.get(chat_id)
-                if cur_turn and cur_turn["thread"].is_alive():
-                    cur_turn["cancel"].set()
+                _abort_chat_turns(chat_id)
                 store.clear_conversation(chat_id)
                 try:
                     send_message(bot_token, chat_id, route["text"])
@@ -1244,8 +1407,12 @@ def run_daemon(repo_root=REPO_ROOT, poll_timeout=25):
                     print(f"[telegram-agy] send error: {exc}", flush=True)
                 continue
             if act == "status":
+                with turns_lock:
+                    cur = active_turns.get(chat_id)
+                    cur_alive = dict(cur) if (cur and cur.get("thread") and cur["thread"].is_alive()) else None
+                    q_cnt = len(pending_turns.get(chat_id) or [])
                 try:
-                    send_message(bot_token, chat_id, format_status_reply(cfg, store, chat_id))
+                    send_message(bot_token, chat_id, format_status_reply(cfg, store, chat_id, active_turn=cur_alive, queued_count=q_cnt))
                 except Exception as exc:
                     print(f"[telegram-agy] status send error: {exc}", flush=True)
                 continue
@@ -1283,20 +1450,44 @@ def run_daemon(repo_root=REPO_ROOT, poll_timeout=25):
                     else:
                         send_message(bot_token, chat_id, f"OAuth login failed: {res_auth.get('error')}")
                     continue
-                with turns_lock:
-                    cur_turn = active_turns.get(chat_id)
-                if cur_turn and cur_turn["thread"].is_alive():
-                    try:
-                        send_message(bot_token, chat_id, "Busy running previous task (send /cancel to abort or /status to check).")
-                    except Exception:
-                        pass
-                    continue
                 media_jobs = []
                 if direct_media is not None:
                     media_jobs.append((direct_media, False))
                 if reply_media is not None:
                     media_jobs.append((reply_media, True))
-                _start_async_turn(chat_id, route["prompt"], media_jobs=media_jobs or None)
+                queued_notice = None
+                start_now = False
+                with turns_lock:
+                    cur_turn = active_turns.get(chat_id)
+                    if cur_turn and not (cur_turn.get("thread") and cur_turn["thread"].is_alive()):
+                        active_turns.pop(chat_id, None)
+                        cur_turn = None
+                    if cur_turn is not None:
+                        q = pending_turns.setdefault(chat_id, [])
+                        if len(q) < MAX_PENDING_PER_CHAT:
+                            q.append({"prompt": route["prompt"], "media_jobs": media_jobs or None})
+                            q_len = len(q)
+                            elapsed = int(max(0, time.time() - float(cur_turn.get("started_at") or time.time())))
+                            preview = cur_turn.get("prompt_preview") or "(running)"
+                            queued_notice = (
+                                f"Queued (#{q_len}) — running previous task ({elapsed}s: {preview}). "
+                                "Will run automatically next (send /cancel to abort)."
+                            )
+                        else:
+                            queued_notice = (
+                                f"Queue is full ({MAX_PENDING_PER_CHAT} pending). "
+                                "Send /status to check or /cancel to abort."
+                            )
+                    else:
+                        start_now = True
+                if queued_notice is not None:
+                    try:
+                        send_message(bot_token, chat_id, queued_notice)
+                    except Exception:
+                        pass
+                    continue
+                if start_now:
+                    _start_async_turn(chat_id, route["prompt"], media_jobs=media_jobs or None)
 
     print("[telegram-agy] stopped cleanly", flush=True)
     return 0

@@ -1392,6 +1392,9 @@ def check_peer_and_openclaw():
                 user_text="",
             )
             assert "[Telegram voice message attached]" in m_prompt and "/tmp/v.ogg" in m_prompt and "read_file" in m_prompt
+            import telegram_conv_sync  # noqa: E402
+            conv_cmd = telegram_agy_daemon.build_agy_command("/bin/agy", "hi", conversation_id="c1")
+            assert "--app_data_dir=antigravity" in conv_cmd and "--project" in conv_cmd and telegram_conv_sync.TELEGRAM_PROJECT_ID in conv_cmd
             assert openclaw_ctl.get_responder_mode({}) == "antigravity"
             assert openclaw_ctl.get_responder_mode({"peer": {"openclaw": {"responder": "openclaw"}}}) == "openclaw"
 
@@ -1418,6 +1421,46 @@ def check_peer_and_openclaw():
                 assert len(recorded) == 2
                 assert "--dangerously-skip-permissions" in recorded[0] and "--mode auto" not in recorded[0]
                 assert "--conversation conv_abc" in recorded[1]
+
+                import threading as _th
+                import time as _tm
+
+                stub_store = type("StubStore", (), {"get_conversation_id": staticmethod(lambda _cid: "conv_12345678")})()
+                idle_st = telegram_agy_daemon.format_status_reply({"local_node": "torre", "nodes": {}}, stub_store, "999")
+                assert "Active Leader: torre" in idle_st and "Task: idle" in idle_st and "Queued:" not in idle_st
+                fake_ev = _th.Event()
+                busy_st = telegram_agy_daemon.format_status_reply(
+                    {"local_node": "torre", "nodes": {}},
+                    stub_store,
+                    "999",
+                    active_turn={"started_at": _tm.time() - 5, "prompt_preview": "hello world", "cancel": fake_ev},
+                    queued_count=2,
+                )
+                assert 'Task: running (' in busy_st and '"hello world"' in busy_st and "Queued: 2" in busy_st
+
+                sleep_script = os.path.join(tmp, "sleep_agy.sh")
+                with open(sleep_script, "w", encoding="utf-8") as f:
+                    f.write("#!/usr/bin/env bash\nsleep 30\n")
+                os.chmod(sleep_script, 0o755)
+                cancel_ev = _th.Event()
+                seen_procs = []
+
+                def _trigger_cancel():
+                    _tm.sleep(0.25)
+                    cancel_ev.set()
+
+                _th.Thread(target=_trigger_cancel, daemon=True).start()
+                t0_cancel = _tm.monotonic()
+                rc_c, _, _, err_c = telegram_agy_daemon._run_agy_subprocess(
+                    [sleep_script],
+                    tmp,
+                    15,
+                    cancel_event=cancel_ev,
+                    on_proc=lambda p: seen_procs.append(p),
+                )
+                elapsed_c = _tm.monotonic() - t0_cancel
+                assert rc_c is None and "Cancelled" in (err_c or "") and elapsed_c < 5.0
+                assert len(seen_procs) >= 2 and seen_procs[0] is not None and seen_procs[-1] is None
 
             # 5. Stdio MCP roundtrip for peer_status & openclaw_control(status)
             mcp_env = dict(os.environ)
