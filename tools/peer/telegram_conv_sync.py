@@ -290,9 +290,40 @@ def migrate_cli_conversation_to_app(conv_id, project_id=TELEGRAM_PROJECT_ID):
     return {"ok": True, "migrated": True, "steps": cli_steps, "rewrote_project_id": rewrote}
 
 
+def _ensure_sync_dir_mounted(sync_dir):
+    """Self-heal stale WSL drvfs mounts (e.g. /mnt/g ENODEV after Windows sleep/Google Drive restart)."""
+    if not sync_dir:
+        return False
+    try:
+        if os.path.isdir(sync_dir):
+            os.listdir(sync_dir)
+            return True
+    except OSError:
+        pass
+    parts = sync_dir.split("/")
+    if os.name != "nt" and len(parts) >= 3 and parts[1] == "mnt" and len(parts[2]) == 1 and parts[2].isalpha():
+        drv = parts[2].upper()
+        mnt = f"/mnt/{parts[2].lower()}"
+        try:
+            subprocess.run(
+                ["wsl.exe", "-u", "root", "-e", "sh", "-c", f"umount -l {mnt} 2>/dev/null || true; mkdir -p {mnt}; mount -t drvfs {drv}: {mnt}"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+        except Exception:
+            pass
+    try:
+        return os.path.isdir(sync_dir) and (os.listdir(sync_dir) is not None)
+    except OSError:
+        return False
+
+
 def sync_conversation_bidirectional(conv_id, sync_dir, local_node="torre", project_id=TELEGRAM_PROJECT_ID):
     """Bidirectionally sync a Telegram conversation between ~/.gemini/antigravity and shared sync_dir."""
-    if not conv_id or not sync_dir:
+    if not conv_id or not sync_dir or not _ensure_sync_dir_mounted(sync_dir):
         return {"ok": False, "action": "noop", "reason": "missing_conv_or_sync_dir"}
 
     ensure_telegram_project(project_id=project_id)
@@ -380,7 +411,7 @@ def sync_conversation_bidirectional(conv_id, sync_dir, local_node="torre", proje
 
 def list_tracked_conversation_ids(sync_dir):
     """Return active Telegram conversation IDs from shared telegram-sessions.json."""
-    if not sync_dir:
+    if not sync_dir or not _ensure_sync_dir_mounted(sync_dir):
         return []
     spath = os.path.join(sync_dir, "openclaw-ha", "telegram-sessions.json")
     if not os.path.isfile(spath):
