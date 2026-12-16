@@ -424,49 +424,92 @@ def configure_openclaw(cfg=None, config_path=None):
 
 
 class LeaseStore:
-    """Atomic JSON HA lease in `<sync_dir>/openclaw-ha/leader.json` with optional fast Tailscale witness."""
+    """Atomic JSON HA lease in `<sync_dir>/openclaw-ha/leader.json` with multi-witness Tailscale fallback."""
 
-    def __init__(self, sync_dir, witness_url=None, token=None):
+    def __init__(self, sync_dir, witness_url=None, token=None, witness_urls=None):
         self.sync_dir = sync_dir
         self.witness_url = (witness_url or "").strip().rstrip("/")
+        urls = []
+        for u in [self.witness_url] + list(witness_urls or []):
+            cleaned = str(u or "").strip().rstrip("/")
+            if cleaned and cleaned not in urls:
+                urls.append(cleaned)
+        self.witness_urls = urls
         self.token = (token or "").strip()
         self.ha_dir = os.path.join(sync_dir, "openclaw-ha") if sync_dir else os.path.join(state_dir(), "openclaw-ha")
         self.lease_path = os.path.join(self.ha_dir, "leader.json")
+        self.local_ha_dir = os.path.join(state_dir(), "openclaw-ha")
+        self.local_lease_path = os.path.join(self.local_ha_dir, "leader.json")
+
+    def _ensure_sync_mounted(self):
+        if self.sync_dir:
+            try:
+                telegram_conv_sync._ensure_sync_dir_mounted(self.sync_dir)
+            except Exception:
+                pass
+
+    def _atomic_write_json(self, path, rec):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = os.path.join(os.path.dirname(path), f".leader.{os.getpid()}.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(rec, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, path)
+
+    def _read_json_file(self, path):
+        if not path:
+            return None
+        try:
+            if not os.path.isfile(path):
+                return None
+            with open(path, "r", encoding="utf-8") as f:
+                obj = json.load(f)
+            return obj if isinstance(obj, dict) else None
+        except Exception:
+            return None
 
     def _witness_call(self, method="GET", payload=None, timeout=1.2):
-        if not self.witness_url or not self.token:
+        if not self.witness_urls or not self.token:
             return None
         data = None if payload is None else json.dumps(payload).encode("utf-8")
         hdrs = {"Authorization": f"Bearer {self.token}"}
         if payload is not None:
             hdrs["Content-Type"] = "application/json"
-        req = urllib.request.Request(self.witness_url + "/ha/lease", data=data, headers=hdrs, method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                return json.loads(r.read().decode("utf-8", "replace"))
-        except Exception:
-            return None
+        for base in self.witness_urls:
+            req = urllib.request.Request(base + "/ha/lease", data=data, headers=hdrs, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    obj = json.loads(r.read().decode("utf-8", "replace"))
+                if isinstance(obj, dict):
+                    return obj
+            except Exception:
+                continue
+        return None
 
     def read_lease(self):
         w_res = self._witness_call("GET")
         if isinstance(w_res, dict) and isinstance(w_res.get("lease"), dict):
             return w_res["lease"]
-        if not os.path.isfile(self.lease_path):
-            return None
-        try:
-            with open(self.lease_path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            return None
+        self._ensure_sync_mounted()
+        rec = self._read_json_file(self.lease_path)
+        if rec is not None:
+            return rec
+        if self.local_lease_path != self.lease_path:
+            return self._read_json_file(self.local_lease_path)
+        return None
 
     def write_lease(self, rec):
-        os.makedirs(self.ha_dir, exist_ok=True)
-        tmp = os.path.join(self.ha_dir, f".leader.{os.getpid()}.tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(rec, f, indent=2)
-            f.write("\n")
-        os.replace(tmp, self.lease_path)
-        return rec
+        self._ensure_sync_mounted()
+        try:
+            self._atomic_write_json(self.lease_path, rec)
+            return rec
+        except OSError:
+            if self.local_lease_path != self.lease_path:
+                try:
+                    self._atomic_write_json(self.local_lease_path, rec)
+                except OSError:
+                    pass
+            return rec
 
     def acquire_or_renew(self, node_name, pid=None, ttl_s=30, force=False, manual_leader=None, now=None):
         if now is None and self.witness_url and self.token:
@@ -549,13 +592,20 @@ def get_lease_store(cfg=None):
     oc_cfg = ((cfg.get("peer") or {}).get("openclaw") or {})
     w_node = (oc_cfg.get("witness_node") or "raspberrypi").strip()
     local_node = (cfg.get("local_node") or "torre").strip()
-    w_url = ""
+    nodes = cfg.get("nodes") or {}
+    w_urls = []
+    candidate_names = []
     if w_node and w_node != local_node:
-        nd = (cfg.get("nodes") or {}).get(w_node) or {}
-        cand = (nd.get("peer_url") or "").strip()
-        if cand and "<" not in cand:
-            w_url = cand
-    return LeaseStore(sdir, witness_url=w_url, token=tok)
+        candidate_names.append(w_node)
+    for nname, nd in nodes.items():
+        if nname != local_node and str((nd or {}).get("role") or "").startswith("edge-") and nname not in candidate_names:
+            candidate_names.append(nname)
+    for cname in candidate_names:
+        nd = nodes.get(cname) or {}
+        cand = (nd.get("peer_url") or "").strip().rstrip("/")
+        if cand and "<" not in cand and cand not in w_urls:
+            w_urls.append(cand)
+    return LeaseStore(sdir, witness_url=(w_urls[0] if w_urls else ""), token=tok, witness_urls=w_urls)
 
 
 def _oc_pid_file():
@@ -933,64 +983,72 @@ def run_sentinel_loop(cfg, once=False):
     _sentinel_log(f"started node={local_node} primary={primary} interval={interval_s}s ttl={ttl_s}s")
 
     while True:
-        _reap_children()
-        now = time.time()
-        lease = store.read_lease()
-        manual = (lease or {}).get("manual_leader")
-        expired = (lease is None) or (now >= float(lease.get("expires_at") or 0.0)) or (lease.get("state") != "LEADER")
-        cur_holder = (lease or {}).get("holder_node")
+        try:
+            _reap_children()
+            now = time.time()
+            lease = store.read_lease()
+            manual = (lease or {}).get("manual_leader")
+            expired = (lease is None) or (now >= float(lease.get("expires_at") or 0.0)) or (lease.get("state") != "LEADER")
+            cur_holder = (lease or {}).get("holder_node")
 
-        if local_node == primary:
-            # Primary yields only when sibling explicitly holds manual_leader AND its lease is still fresh
-            if manual and manual != local_node and not expired:
-                if _read_pid(_oc_pid_file()):
-                    _sentinel_log(f"primary yielding to manual_leader={manual}; stopping local responder")
-                    cmd_stop(cfg, release_lease=False)
-                if last_state != f"yield:{manual}":
-                    _sentinel_log(f"state=yield holder={cur_holder} manual_leader={manual}")
-                    last_state = f"yield:{manual}"
+            if local_node == primary:
+                # Primary yields only when sibling explicitly holds manual_leader AND its lease is still fresh
+                if manual and manual != local_node and not expired:
+                    if _read_pid(_oc_pid_file()):
+                        _sentinel_log(f"primary yielding to manual_leader={manual}; stopping local responder")
+                        cmd_stop(cfg, release_lease=False)
+                    if last_state != f"yield:{manual}":
+                        _sentinel_log(f"state=yield holder={cur_holder} manual_leader={manual}")
+                        last_state = f"yield:{manual}"
+                else:
+                    res = cmd_start(cfg, force=expired, manual_leader=None)
+                    cur_state = f"primary_active:ok={res.get('ok')}"
+                    if cur_state != last_state or not res.get("already_running"):
+                        _sentinel_log(f"state=primary_active expired={expired} res_ok={res.get('ok')} pid={res.get('pid')} err={res.get('error')}")
+                        last_state = cur_state
             else:
-                res = cmd_start(cfg, force=expired, manual_leader=None)
-                cur_state = f"primary_active:ok={res.get('ok')}"
-                if cur_state != last_state or not res.get("already_running"):
-                    _sentinel_log(f"state=primary_active expired={expired} res_ok={res.get('ok')} pid={res.get('pid')} err={res.get('error')}")
-                    last_state = cur_state
-        else:
-            primary_up = _probe_node_peer(cfg, primary)
-            if primary_up:
-                if failures > 0:
-                    _sentinel_log(f"primary={primary} recovered after {failures} failed probes")
-                failures = 0
-                if manual == local_node:
-                    res = cmd_start(cfg, force=False, manual_leader=local_node)
-                    if last_state != "standby_manual":
-                        _sentinel_log(f"state=standby_manual holder={local_node} ok={res.get('ok')}")
-                        last_state = "standby_manual"
-                elif _read_pid(_oc_pid_file()) or (cur_holder == local_node and (lease or {}).get("state") == "LEADER"):
-                    _sentinel_log(f"fallback to primary={primary}; stopping standby responder and releasing lease")
-                    cmd_stop(cfg, release_lease=True)
-                    last_state = "standby_idle"
-                elif last_state != "standby_idle":
-                    _sentinel_log(f"state=standby_idle primary={primary} holder={cur_holder}")
-                    last_state = "standby_idle"
-            else:
-                failures += 1
-                _sentinel_log(f"probe failed for primary={primary} ({failures}/{need_fails}) expired={expired} manual={manual}")
-                if (manual == local_node) or (failures >= need_fails and expired):
-                    _sentinel_log(f"failover triggered on {local_node} (failures={failures}, expired={expired}, manual={manual})")
-                    res = cmd_start(cfg, force=True, manual_leader=manual)
-                    _sentinel_log(f"failover start res_ok={res.get('ok')} pid={res.get('pid')} err={res.get('error')}")
-                    last_state = "standby_failover"
+                primary_up = _probe_node_peer(cfg, primary)
+                if primary_up:
+                    if failures > 0:
+                        _sentinel_log(f"primary={primary} recovered after {failures} failed probes")
+                    failures = 0
+                    if manual == local_node:
+                        res = cmd_start(cfg, force=False, manual_leader=local_node)
+                        if last_state != "standby_manual":
+                            _sentinel_log(f"state=standby_manual holder={local_node} ok={res.get('ok')}")
+                            last_state = "standby_manual"
+                    elif _read_pid(_oc_pid_file()) or (cur_holder == local_node and (lease or {}).get("state") == "LEADER"):
+                        _sentinel_log(f"fallback to primary={primary}; stopping standby responder and releasing lease")
+                        cmd_stop(cfg, release_lease=True)
+                        if sync_dir:
+                            try:
+                                telegram_conv_sync.sync_all_telegram_conversations(sync_dir, local_node=local_node)
+                            except Exception as exc:
+                                _sentinel_log(f"fallback conv-sync warning: {exc}")
+                        last_state = "standby_idle"
+                    elif last_state != "standby_idle":
+                        _sentinel_log(f"state=standby_idle primary={primary} holder={cur_holder}")
+                        last_state = "standby_idle"
+                else:
+                    failures += 1
+                    _sentinel_log(f"probe failed for primary={primary} ({failures}/{need_fails}) expired={expired} manual={manual}")
+                    if (manual == local_node) or (failures >= need_fails and expired):
+                        _sentinel_log(f"failover triggered on {local_node} (failures={failures}, expired={expired}, manual={manual})")
+                        res = cmd_start(cfg, force=True, manual_leader=manual)
+                        _sentinel_log(f"failover start res_ok={res.get('ok')} pid={res.get('pid')} err={res.get('error')}")
+                        last_state = "standby_failover"
 
-        if sync_dir and (sync_tick % 3 == 0):
-            try:
-                sres = telegram_conv_sync.sync_all_telegram_conversations(sync_dir, local_node=local_node)
-                for cid, info in (sres or {}).items():
-                    if info.get("action") in ("pushed", "pulled"):
-                        _sentinel_log(f"conv-sync {cid[:8]} action={info['action']} steps={info.get('local_steps')}")
-            except Exception as exc:
-                _sentinel_log(f"conv-sync error: {exc}")
-        sync_tick += 1
+            if sync_dir and (sync_tick % 3 == 0):
+                try:
+                    sres = telegram_conv_sync.sync_all_telegram_conversations(sync_dir, local_node=local_node)
+                    for cid, info in (sres or {}).items():
+                        if info.get("action") in ("pushed", "pulled"):
+                            _sentinel_log(f"conv-sync {cid[:8]} action={info['action']} steps={info.get('local_steps')}")
+                except Exception as exc:
+                    _sentinel_log(f"conv-sync error: {exc}")
+            sync_tick += 1
+        except Exception as exc:
+            _sentinel_log(f"loop error: {exc}")
 
         if once:
             break

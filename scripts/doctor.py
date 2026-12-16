@@ -1415,6 +1415,31 @@ def check_peer_and_openclaw():
             assert openclaw_ctl.get_responder_mode({}) == "antigravity"
             assert openclaw_ctl.get_responder_mode({"peer": {"openclaw": {"responder": "openclaw"}}}) == "openclaw"
 
+            _orig_state_dir = openclaw_ctl.state_dir
+            try:
+                _tmp_state = os.path.join(tmp, "ha_state")
+                openclaw_ctl.state_dir = lambda: _tmp_state
+                _sample_cfg = {
+                    "local_node": "torre",
+                    "nodes": {
+                        "torre": {"role": "desktop-cuda-workstation", "peer_url": "http://127.0.0.1:19990"},
+                        "raspberrypi": {"role": "edge-arm-witness", "peer_url": "http://127.0.0.1:19991"},
+                        "arduq": {"role": "edge-dual-mpu-mcu", "peer_url": "http://127.0.0.1:19992"},
+                    },
+                    "peer": {"sync_dir": "", "token": "t_doc", "openclaw": {"witness_node": "raspberrypi"}},
+                }
+                _ls_multi = openclaw_ctl.get_lease_store(_sample_cfg)
+                assert _ls_multi.witness_urls == ["http://127.0.0.1:19991", "http://127.0.0.1:19992"]
+                _unwritable_dir = os.path.join(tmp, "not_a_dir_file")
+                with open(_unwritable_dir, "w", encoding="utf-8") as _uf:
+                    _uf.write("x")
+                _ls_fb = openclaw_ctl.LeaseStore(_unwritable_dir, witness_url="", token="")
+                _ls_fb.write_lease({"holder_node": "torre", "state": "LEADER", "expires_at": 9999999999.0})
+                _got_fb = _ls_fb.read_lease()
+                assert _got_fb and _got_fb["holder_node"] == "torre"
+            finally:
+                openclaw_ctl.state_dir = _orig_state_dir
+
             if os.name != "nt":
                 mock_agy = os.path.join(tmp, "mock_agy.sh")
                 args_log = os.path.join(tmp, "mock_agy_args.txt")

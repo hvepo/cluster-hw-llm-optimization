@@ -540,6 +540,11 @@ class SessionStore:
             if isinstance(local.get("sessions"), dict):
                 self.data["sessions"] = dict(local["sessions"])
 
+        if self.sync_dir and self.shared_path:
+            try:
+                telegram_conv_sync._ensure_sync_dir_mounted(self.sync_dir)
+            except Exception:
+                pass
         shared = self._safe_load_json(self.shared_path)
         if shared:
             shared_sessions = shared.get("sessions") if isinstance(shared.get("sessions"), dict) else shared
@@ -555,6 +560,8 @@ class SessionStore:
         self._atomic_write(self.state_path, self.data)
         if sync_sessions and self.shared_path:
             try:
+                if self.sync_dir:
+                    telegram_conv_sync._ensure_sync_dir_mounted(self.sync_dir)
                 self._atomic_write(self.shared_path, {"sessions": self.data["sessions"], "updated_at": time.time()})
             except OSError:
                 pass
