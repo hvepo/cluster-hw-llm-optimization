@@ -206,6 +206,15 @@ def load_cluster_config(repo_root=None):
         with open(loc_path, encoding="utf-8") as f:
             cfg = _deep_merge(cfg, json.load(f))
 
+    # Drop nodes explicitly marked disabled (enabled=false or disabled=true) in cluster.local.json
+    nodes = cfg.get("nodes")
+    if isinstance(nodes, dict):
+        cfg["nodes"] = {
+            k: v
+            for k, v in nodes.items()
+            if not (isinstance(v, dict) and (v.get("enabled") is False or v.get("disabled") is True))
+        }
+
     # Environment variable overrides
     if os.environ.get("CLUSTER_LOCAL_NODE"):
         cfg["local_node"] = os.environ["CLUSTER_LOCAL_NODE"]
